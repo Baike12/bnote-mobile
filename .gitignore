@@ -1,0 +1,13 @@
+# XcodeGen output: regenerate with `cd ios && xcodegen generate`.
+ios/BnoteMobile.xcodeproj/
+ios/build/
+ios/DerivedData/
+build/
+DerivedData/
+
+# Swift Package Manager (if a package is added later).
+.build/
+.swiftpm/
+
+# macOS
+.DS_Store

@@ -1,0 +1,55 @@
+name: BnoteMobile
+options:
+  bundleIdPrefix: com.baike
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+targets:
+  BnoteMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: BnoteMobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile
+        PRODUCT_NAME: bnote
+        PRODUCT_MODULE_NAME: BnoteMobile
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_KEY_CFBundleDisplayName: bnote
+        INFOPLIST_KEY_NSCameraUsageDescription: 扫描配对二维码需要相机
+        INFOPLIST_KEY_NSFaceIDUsageDescription: 解锁 bnote 需要 Face ID
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+  BnoteMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: BnoteMobileTests
+    dependencies:
+      - target: BnoteMobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile.tests
+        GENERATE_INFOPLIST_FILE: YES
+        # The built app is `bnote.app` (PRODUCT_NAME), not the target name the
+        # generator would use for TEST_HOST.
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/bnote.app/bnote"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  BnoteMobile:
+    build:
+      targets:
+        BnoteMobile: all
+        BnoteMobileTests: [test]
+    test:
+      targets:
+        - BnoteMobileTests

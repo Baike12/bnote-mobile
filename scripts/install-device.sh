@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Builds the app and installs it on a connected iPhone.
+#
+#   DEVELOPMENT_TEAM=ABCDE12345 scripts/install-device.sh [device-udid]
+#
+# Prerequisites: Xcode installed and selected, the iPhone connected and
+# trusted, Developer Mode on, and the Apple ID signed into Xcode's Accounts.
+# The free personal team re-signs every 7 days; rerun this script (or
+# scripts/resign.sh) before the profile expires.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+device="${1:-}"
+
+if [[ -z "${DEVELOPMENT_TEAM:-}" ]]; then
+  echo "set DEVELOPMENT_TEAM to your 10-character team id" >&2
+  echo "Xcode → Settings → Accounts shows it at the end of the team row" >&2
+  exit 1
+fi
+
+if [[ -z "$device" ]]; then
+  device="$(xcrun devicectl list devices 2>/dev/null \
+    | awk '/connected|available/ && /iPhone|iPad/ {print $3; exit}')"
+fi
+if [[ -z "$device" ]]; then
+  echo "no connected iPhone found; pass its UDID as the first argument" >&2
+  xcrun devicectl list devices >&2 || true
+  exit 1
+fi
+
+cd "$root/ios"
+xcodebuild \
+  -project BnoteMobile.xcodeproj \
+  -scheme BnoteMobile \
+  -configuration Debug \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath build \
+  -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+  CODE_SIGN_STYLE=Automatic \
+  build
+
+app="$root/ios/build/Build/Products/Debug-iphoneos/bnote.app"
+if [[ ! -d "$app" ]]; then
+  echo "build finished but $app is missing" >&2
+  exit 1
+fi
+
+xcrun devicectl device install app --device "$device" "$app"
+echo "installed on $device; first launch needs Settings → General → VPN & Device Management → trust the developer certificate"
