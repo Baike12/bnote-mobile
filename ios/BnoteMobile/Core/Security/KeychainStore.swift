@@ -5,22 +5,17 @@ import Security
 ///
 /// Every item is `WhenUnlockedThisDeviceOnly`: it never leaves this device, is
 /// unreadable while the phone is locked, and is excluded from backups. The
-/// b-todo key and the device's X25519 secret both live here; nothing secret is
-/// written to UserDefaults or a file.
+/// b-todo key and the remote key both live here; the non-secret base URL is in
+/// UserDefaults.
 enum KeychainStore {
     static let service = "com.baike.bnotemobile"
 
     enum Account {
+        /// Display/audit label sent in `hs_start`; not an identity.
         static let deviceId = "device-id"
-        static let deviceSecret = "device-x25519-secret"
-        static let devicePublic = "device-x25519-public"
-        static let macEd = "mac-ed25519-public"
-        static let macX = "mac-x25519-public"
-        static let room = "relay-room"
-        static let relayURL = "relay-url"
-        static let hostName = "host-name"
+        /// The only remote credential: 32 random bytes derived room + PSK.
+        static let remoteKey = "remote-key"
         static let todoKey = "todo-key"
-        static let todoServer = "todo-server"
         static let todoDeviceId = "todo-device-id"
     }
 

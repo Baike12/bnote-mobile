@@ -24,7 +24,6 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_KEY_CFBundleDisplayName: bnote
-        INFOPLIST_KEY_NSCameraUsageDescription: 扫描配对二维码需要相机
         INFOPLIST_KEY_NSFaceIDUsageDescription: 解锁 bnote 需要 Face ID
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait

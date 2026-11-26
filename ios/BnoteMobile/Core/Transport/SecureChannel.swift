@@ -1,9 +1,9 @@
 import Foundation
 
 /// One direction of the E2E channel: a ChaCha20-Poly1305 key, the next `seq`,
-/// and the replay window for what arrives. Seq starts at 1 for the encrypted
-/// handshake message, so application traffic starts at 2 (`protocol/v1.md`
-/// §5.4 step 6) — `beginApplication()` enforces that on both directions.
+/// and the replay window for what arrives. Seq 1 carries `hs_confirm` /
+/// `hs_ok`, so application traffic starts at 2 (`protocol/v2.md` §6.3) —
+/// `beginApplication()` enforces that on both directions.
 struct SecureChannel: Sendable {
     let h2t: Data
     let t2h: Data
@@ -24,8 +24,12 @@ struct SecureChannel: Sendable {
         }
     }
 
-    init(sharedSecret: Data, transcript: Data, room: String) throws {
-        let keys = try ProtocolCrypto.deriveKeys(sharedSecret: sharedSecret, transcript: transcript)
+    init(psk: Data, sharedSecret: Data, transcript: Data, room: String) {
+        let keys = ProtocolCrypto.deriveKeys(
+            psk: psk,
+            sharedSecret: sharedSecret,
+            transcript: transcript
+        )
         self.h2t = keys.h2t
         self.t2h = keys.t2h
         self.room = room

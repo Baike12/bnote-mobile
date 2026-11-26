@@ -25,87 +25,51 @@ final class CryptoVectorTests: XCTestCase {
         return value
     }
 
-    func testPairingVector() throws {
-        let e2e = try load("e2e")
-        guard let pair = e2e["pair"] as? [String: Any] else { return XCTFail("pair") }
-        let seed = try hex(pair, "macEdSeed")
-        let macEd = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
-            .publicKey.rawRepresentation
-        XCTAssertEqual(ProtocolCrypto.hexEncode(macEd), try string(pair, "macEdPub"))
+    func testHandshakeVector() throws {
+        let vector = try load("handshake")
+        let remoteKey = try hex(vector, "remoteKey")
+        XCTAssertEqual(
+            ProtocolCrypto.hexEncode(ProtocolCrypto.deriveRoom(remoteKey: remoteKey)),
+            try string(vector, "room")
+        )
+        let psk = ProtocolCrypto.derivePSK(remoteKey: remoteKey)
+        XCTAssertEqual(ProtocolCrypto.hexEncode(psk), try string(vector, "psk"))
 
-        let macX = try ProtocolCrypto.x25519Public(secret: try hex(pair, "macXPriv"))
-        let phoneEph = try ProtocolCrypto.x25519Public(secret: try hex(pair, "phoneEphPriv"))
-        let macEph = try ProtocolCrypto.x25519Public(secret: try hex(pair, "macEphPriv"))
-        XCTAssertEqual(ProtocolCrypto.hexEncode(macX), try string(pair, "macXPub"))
+        let phoneSecret = try hex(vector, "phoneEphPriv")
+        let hostSecret = try hex(vector, "hostEphPriv")
+        let phoneEph = try ProtocolCrypto.x25519Public(secret: phoneSecret)
+        let hostEph = try ProtocolCrypto.x25519Public(secret: hostSecret)
+        XCTAssertEqual(ProtocolCrypto.hexEncode(phoneEph), try string(vector, "phoneEphPub"))
+        XCTAssertEqual(ProtocolCrypto.hexEncode(hostEph), try string(vector, "hostEphPub"))
 
-        let th = ProtocolCrypto.pairTranscript(
-            room: try string(pair, "room"),
-            deviceId: try string(pair, "deviceId"),
-            macEd: macEd,
-            macX: macX,
+        let th = try ProtocolCrypto.handshakeTranscript(
+            room: try string(vector, "room"),
+            deviceId: try string(vector, "deviceId"),
+            name: try string(vector, "name"),
             phoneEph: phoneEph,
-            macEph: macEph
+            hostEph: hostEph
         )
-        XCTAssertEqual(ProtocolCrypto.hexEncode(th), try string(pair, "th"))
+        XCTAssertEqual(ProtocolCrypto.hexEncode(th), try string(vector, "th"))
 
-        let ss = try ProtocolCrypto.sharedSecret(
-            secret: try hex(pair, "phoneEphPriv"),
-            peerPublic: macEph
+        let ss = try ProtocolCrypto.sharedSecret(secret: phoneSecret, peerPublic: hostEph)
+        XCTAssertEqual(ProtocolCrypto.hexEncode(ss), try string(vector, "ss"))
+        XCTAssertEqual(
+            ProtocolCrypto.hexEncode(ProtocolCrypto.handshakePRK(psk: psk, sharedSecret: ss)),
+            try string(vector, "prk")
         )
-        XCTAssertEqual(ProtocolCrypto.hexEncode(ss), try string(pair, "ss"))
-        let keys = try ProtocolCrypto.deriveKeys(sharedSecret: ss, transcript: th)
-        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.h2t), try string(pair, "h2t"))
-        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.t2h), try string(pair, "t2h"))
 
-        let proof = ProtocolCrypto.pairingProof(code: try hex(pair, "code"), transcript: th)
-        XCTAssertEqual(ProtocolCrypto.hexEncode(proof), try string(pair, "proof"))
-
-        // CryptoKit hedges the Ed25519 nonce, so verify rather than compare.
-        XCTAssertTrue(ProtocolCrypto.verifySignature(
-            publicKey: macEd,
-            message: th,
-            signature: try hex(pair, "sig")
-        ))
-    }
-
-    func testAuthVector() throws {
-        let e2e = try load("e2e")
-        guard let auth = e2e["auth"] as? [String: Any] else { return XCTFail("auth") }
-        let phoneStatic = try ProtocolCrypto.x25519Public(secret: try hex(auth, "phoneStaticPriv"))
-        XCTAssertEqual(ProtocolCrypto.hexEncode(phoneStatic), try string(auth, "phoneStaticPub"))
-        let phoneEph = try ProtocolCrypto.x25519Public(secret: try hex(auth, "phoneEphPriv"))
-        let macEph = try ProtocolCrypto.x25519Public(secret: try hex(auth, "macEphPriv"))
-        let macX = try hex(auth, "macXPub")
-        let macEd = try hex(auth, "macEdPub")
-
-        let th = ProtocolCrypto.authTranscript(
-            room: try string(auth, "room"),
-            deviceId: try string(auth, "deviceId"),
-            macEd: macEd,
-            macX: macX,
-            phoneStatic: phoneStatic,
-            phoneEph: phoneEph,
-            macEph: macEph
+        let keys = ProtocolCrypto.deriveKeys(psk: psk, sharedSecret: ss, transcript: th)
+        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.h2t), try string(vector, "h2t"))
+        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.t2h), try string(vector, "t2h"))
+        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.kAuth), try string(vector, "kAuth"))
+        XCTAssertEqual(
+            ProtocolCrypto.hexEncode(ProtocolCrypto.hostTag(kAuth: keys.kAuth, transcript: th)),
+            try string(vector, "hostTag")
         )
-        XCTAssertEqual(ProtocolCrypto.hexEncode(th), try string(auth, "th"))
-
-        let ss = try ProtocolCrypto.sharedSecret(
-            secret: try hex(auth, "phoneEphPriv"),
-            peerPublic: macX
-        ) + ProtocolCrypto.sharedSecret(
-            secret: try hex(auth, "phoneStaticPriv"),
-            peerPublic: macEph
+        XCTAssertEqual(
+            ProtocolCrypto.hexEncode(ProtocolCrypto.phoneTag(kAuth: keys.kAuth, transcript: th)),
+            try string(vector, "phoneTag")
         )
-        XCTAssertEqual(ProtocolCrypto.hexEncode(ss), try string(auth, "ss"))
-        let keys = try ProtocolCrypto.deriveKeys(sharedSecret: ss, transcript: th)
-        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.h2t), try string(auth, "h2t"))
-        XCTAssertEqual(ProtocolCrypto.hexEncode(keys.t2h), try string(auth, "t2h"))
-
-        XCTAssertTrue(ProtocolCrypto.verifySignature(
-            publicKey: macEd,
-            message: th,
-            signature: try hex(auth, "sig")
-        ))
     }
 
     func testAEADVectors() throws {
@@ -117,7 +81,7 @@ final class CryptoVectorTests: XCTestCase {
             let aad = try string(item, "aad")
             let parts = aad.split(separator: "|", omittingEmptySubsequences: false)
             XCTAssertEqual(parts.count, 5)
-            guard parts.count == 5, let seq = UInt64(parts[4]) else {
+            guard parts.count == 5, parts[1] == "v2", let seq = UInt64(parts[4]) else {
                 return XCTFail("aad shape")
             }
             let room = String(parts[2])
@@ -163,8 +127,24 @@ final class CryptoVectorTests: XCTestCase {
         }
     }
 
-    func testPinnedCertificateValue() {
-        XCTAssertEqual(PinnedCert.spkiSHA256Base64.count, 44)
-        XCTAssertTrue(PinnedCert.host.contains("."))
+    func testFrameVectorsDecode() throws {
+        let vector = try load("frames")
+        for item in (vector["frames"] as? [[String: Any]] ?? []) {
+            guard let name = item["name"] as? String,
+                  let text = item["json"] as? String
+            else { return XCTFail("frame shape") }
+            guard let frame = try? JSONDecoder().decode(RelayFrame.self, from: Data(text.utf8))
+            else { return XCTFail("decode \(name)") }
+            XCTAssertEqual(frame.v, 2, name)
+            if frame.type == "presence" {
+                XCTAssertNotNil(frame.present, name)
+                XCTAssertNotNil(frame.epoch, name)
+            }
+        }
+        // Offline presence must serialize `false`, not drop the field.
+        let frame = RelayFrame(type: "presence", present: false, epoch: 0)
+        let encoded = try JSONEncoder().encode(frame)
+        let text = String(data: encoded, encoding: .utf8) ?? ""
+        XCTAssertTrue(text.contains("\"present\":false"), text)
     }
 }

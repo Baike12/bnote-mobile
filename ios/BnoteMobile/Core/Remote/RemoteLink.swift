@@ -1,32 +1,26 @@
 import Foundation
 
-/// Owns the connection to the Mac: when to connect, how to reconnect, and the
-/// fan-out of decrypted events to every observer.
+/// Owns the connection to the Mac: when to connect, how to reconnect, when to
+/// re-handshake, and the fan-out of decrypted events to every observer.
 ///
-/// `RelayClient` is single-use by design; this type is the only place that
-/// builds one, so the reconnect policy (0.5 s → 8 s backoff) lives here and
-/// not inside the transport state machine.
+/// The relay's presence/epoch is the single trigger: `present:false` means the
+/// Mac is offline; `present:true` with a new epoch means a (possibly new) host
+/// socket is there and the E2E keys must be re-derived.
 @MainActor
 final class RemoteLink: ObservableObject {
     enum Status: Equatable {
-        case unpaired
+        case unconfigured
         case connecting
+        case macOffline
         case live
         case reconnecting(String)
-        case revoked
+        case authFailed
         case failed(String)
 
         var isLive: Bool { self == .live }
     }
 
-    struct Credentials: Sendable {
-        let room: String
-        let relayURL: URL
-        let macEd: Data
-        let macX: Data
-    }
-
-    @Published private(set) var status: Status = .unpaired
+    @Published private(set) var status: Status = .unconfigured
     @Published private(set) var deviceId: String?
     @Published private(set) var lastConnectedAt: Date?
 
@@ -35,6 +29,8 @@ final class RemoteLink: ObservableObject {
     private var loopTask: Task<Void, Never>?
     private var eventContinuations: [UUID: AsyncStream<JSONValue>.Continuation] = [:]
     private var shouldRun = false
+    private var lastEpoch: UInt64?
+    private var authFailed = false
 
     init(deviceName: String) {
         self.deviceName = deviceName
@@ -46,52 +42,32 @@ final class RemoteLink: ObservableObject {
     func start() {
         guard !shouldRun else { return }
         shouldRun = true
+        authFailed = false
         refreshStoredState()
-        guard credentials() != nil, let deviceId else {
-            status = .unpaired
+        guard credentials != nil, deviceId != nil else {
+            status = .unconfigured
             return
         }
         let link = self
-        loopTask = Task { await link.reconnectLoop(deviceId: deviceId) }
+        loopTask = Task { await link.reconnectLoop() }
     }
 
     func stop() {
         shouldRun = false
         loopTask?.cancel()
         loopTask = nil
+        lastEpoch = nil
         let client = self.client
         self.client = nil
         Task { await client?.close() }
     }
 
-    /// First pairing from the QR. The relay URL and the Mac keys in the QR are
-    /// long-lived; the code inside is one-time and never stored.
-    func pair(qr: String) async throws {
-        let invite = try PairInvite.parse(qr)
-        guard invite.expiresAt > Date() else {
-            throw RelayClient.RelayError.handshake("PAIR_EXPIRED")
-        }
+    /// Applies a base URL or remote-key change: the old socket belongs to a
+    /// different room, so it is closed and the loop starts over.
+    func restart() {
         stop()
-        let deviceId = RelayClient.randomHex(16)
-        let client = RelayClient(invite: invite, deviceId: deviceId)
-        status = .connecting
-        do {
-            try await client.open()
-            try await client.pair(deviceName: deviceName)
-        } catch {
-            await client.close()
-            status = .failed(error.localizedDescription)
-            throw error
-        }
-        self.client = client
-        self.deviceId = deviceId
-        self.status = .live
-        self.lastConnectedAt = Date()
-        refreshStoredState()
-        shouldRun = true
-        pump(client)
-        let link = self
-        loopTask = Task { await link.reconnectLoop(deviceId: deviceId) }
+        status = .unconfigured
+        start()
     }
 
     /// The RPC entry point. Throws `MAC_OFFLINE` when no connection is live so
@@ -113,76 +89,100 @@ final class RemoteLink: ObservableObject {
         }
     }
 
-    func unpair() {
+    /// Forgets the remote key. The Mac's key is unchanged, so the phone simply
+    /// stops connecting until a new key is pasted.
+    func clearCredentials() {
         stop()
-        for account in [
-            KeychainStore.Account.deviceId,
-            KeychainStore.Account.deviceSecret,
-            KeychainStore.Account.devicePublic,
-            KeychainStore.Account.macEd,
-            KeychainStore.Account.macX,
-            KeychainStore.Account.room,
-            KeychainStore.Account.relayURL,
-        ] {
-            KeychainStore.delete(account: account)
-        }
-        deviceId = nil
-        status = .unpaired
+        KeychainStore.delete(account: KeychainStore.Account.remoteKey)
+        status = .unconfigured
     }
 
     // MARK: - Connection loop
 
-    private func reconnectLoop(deviceId: String) async {
+    private func reconnectLoop() async {
         var delay: Double = 0.5
         while shouldRun && !Task.isCancelled {
-            if client != nil, status.isLive {
-                // Existing connection is alive; wait for it to finish.
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                continue
-            }
-            guard let credentials = credentials() else {
-                status = .unpaired
+            guard let credentials, let deviceId else {
+                status = .unconfigured
                 return
             }
             status = .connecting
-            let invite = PairInvite(
-                relayURL: credentials.relayURL,
-                room: credentials.room,
-                macEd: credentials.macEd,
-                macX: credentials.macX,
-                code: Data(),
-                expiresAt: .distantFuture
-            )
-            let client = RelayClient(invite: invite, deviceId: deviceId)
+            let client = RelayClient(credentials: credentials, deviceId: deviceId)
             do {
                 try await client.open()
-                try await client.authenticate()
-                self.client = client
-                status = .live
-                lastConnectedAt = Date()
-                delay = 0.5
-                pump(client)
             } catch {
                 await client.close()
                 if !shouldRun || Task.isCancelled { return }
-                if let relayError = error as? RelayClient.RelayError,
-                   case .handshake(let code) = relayError,
-                   code == "DEVICE_REVOKED" || code == "DEVICE_UNKNOWN"
-                {
-                    status = .revoked
-                    shouldRun = false
-                    return
-                }
                 status = .reconnecting(error.localizedDescription)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 delay = min(delay * 2, 8)
+                continue
+            }
+            self.client = client
+            delay = 0.5
+            let watcher = Task { await self.watchPresence(client) }
+            pumpEvents(client)
+            while shouldRun && !Task.isCancelled && self.client === client {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            watcher.cancel()
+            await client.close()
+            if self.client === client { self.client = nil }
+            if authFailed {
+                shouldRun = false
+                status = .authFailed
+                return
+            }
+            if shouldRun && !Task.isCancelled {
+                status = .reconnecting("连接已断开")
             }
         }
     }
 
-    /// Pumps one client's events into the shared stream; when the stream ends
-    /// the client is gone and the loop reconnects.
-    private func pump(_ client: RelayClient) {
+    /// Drives the E2E handshake from the relay's presence announcements.
+    private func watchPresence(_ client: RelayClient) async {
+        let stream = await client.presenceStream()
+        for await presence in stream {
+            guard shouldRun, !Task.isCancelled, self.client === client else { return }
+            guard presence.present else {
+                status = .macOffline
+                continue
+            }
+            if status.isLive && presence.epoch == lastEpoch { continue }
+            var attempt = 0
+            while shouldRun && self.client === client && attempt < 3 {
+                if let latest = await client.latestPresenceValue(), !latest.present {
+                    status = .macOffline
+                    break
+                }
+                status = .connecting
+                do {
+                    try await client.handshake(deviceName: deviceName)
+                    guard shouldRun, self.client === client else { return }
+                    lastEpoch = presence.epoch
+                    status = .live
+                    lastConnectedAt = Date()
+                    break
+                } catch {
+                    if case RelayClient.RelayError.handshake(let code) = error,
+                       code == "AUTH_FAILED"
+                    {
+                        authFailed = true
+                        shouldRun = false
+                        status = .authFailed
+                        return
+                    }
+                    attempt += 1
+                    status = .macOffline
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+        }
+    }
+
+    /// Pumps one client's app events into the shared stream; when the stream
+    /// ends the client is gone and the loop reconnects.
+    private func pumpEvents(_ client: RelayClient) {
         Task { [weak self] in
             let stream = await client.eventStream()
             for await event in stream {
@@ -210,19 +210,30 @@ final class RemoteLink: ObservableObject {
     // MARK: - Stored credentials
 
     private func refreshStoredState() {
-        deviceId = KeychainStore.string(account: KeychainStore.Account.deviceId)
-        if credentials() != nil && status == .unpaired {
+        if let stored = KeychainStore.string(account: KeychainStore.Account.deviceId) {
+            deviceId = stored
+        } else {
+            let generated = RelayClient.randomHex(16)
+            if (try? KeychainStore.setString(generated, account: KeychainStore.Account.deviceId)) != nil {
+                deviceId = generated
+            }
+        }
+        if credentials != nil && status == .unconfigured {
             status = .connecting
         }
     }
 
-    private func credentials() -> Credentials? {
-        guard let room = KeychainStore.string(account: KeychainStore.Account.room),
-              let relayText = KeychainStore.string(account: KeychainStore.Account.relayURL),
-              let relayURL = URL(string: relayText),
-              let macEd = KeychainStore.get(account: KeychainStore.Account.macEd),
-              let macX = KeychainStore.get(account: KeychainStore.Account.macX)
+    private var credentials: RelayClient.Credentials? {
+        guard let keyData = KeychainStore.get(account: KeychainStore.Account.remoteKey),
+              keyData.count == 32
         else { return nil }
-        return Credentials(room: room, relayURL: relayURL, macEd: macEd, macX: macX)
+        let base = ServerEndpoints.baseURL()
+        let room = ProtocolCrypto.hexEncode(ProtocolCrypto.deriveRoom(remoteKey: keyData))
+        return RelayClient.Credentials(
+            baseURL: base,
+            relayURL: ServerEndpoints.relay(base),
+            room: room,
+            psk: ProtocolCrypto.derivePSK(remoteKey: keyData)
+        )
     }
 }

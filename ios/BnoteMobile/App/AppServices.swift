@@ -22,6 +22,9 @@ final class AppServices: ObservableObject {
     func start() async {
         guard !started else { return }
         started = true
+        // Keychain items are WhenUnlockedThisDeviceOnly, so the v1 → v2 reset
+        // can only run here, after Face ID unlocked the device.
+        LegacyMigration.runIfNeeded()
         code.bind(remote)
         remote.start()
         await todo.start()

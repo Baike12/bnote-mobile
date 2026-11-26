@@ -12,6 +12,15 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 device="${1:-}"
 
+if ! xcodebuild -version 2>/dev/null | head -1 | grep -q "^Xcode"; then
+  if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    echo "xcodebuild is using CommandLineTools, not Xcode." >&2
+    echo "either run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer" >&2
+    echo "or export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >&2
+    exit 1
+  fi
+fi
+
 if [[ -z "${DEVELOPMENT_TEAM:-}" ]]; then
   echo "set DEVELOPMENT_TEAM to your 10-character team id" >&2
   echo "Xcode → Settings → Accounts shows it at the end of the team row" >&2

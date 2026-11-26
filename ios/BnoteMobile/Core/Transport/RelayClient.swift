@@ -1,7 +1,7 @@
 import Foundation
 
-/// One terminal connection to the Mac through the relay: relay handshake,
-/// E2E pairing/authentication, then RPCs and events (`protocol/v1.md` §3–§6).
+/// One terminal connection to the Mac through the relay: relay hello, the v2
+/// E2E handshake, then RPCs and events (`protocol/v2.md` §3–§8).
 ///
 /// The actor is single-use: after `close` the owner builds a new client. That
 /// keeps every per-connection value (ephemeral keys, seq counters, replay
@@ -31,17 +31,24 @@ actor RelayClient {
 
         private static func handshakeText(_ code: String) -> String {
             switch code {
-            case "PAIR_EXPIRED": return "配对码已过期，请在 Mac 上重新生成二维码"
-            case "PAIR_CODE_INVALID": return "配对码不正确"
-            case "PAIR_CONSUMED": return "这个二维码已经用过了，请重新生成"
-            case "PAIR_CLOSED": return "Mac 上已关闭配对，请重新生成二维码"
-            case "PAIR_REJECTED": return "Mac 拒绝了这次配对"
-            case "DEVICE_UNKNOWN": return "Mac 不认识这台设备，请重新配对"
-            case "DEVICE_REVOKED": return "这台设备已被 Mac 吊销"
-            case "AUTH_FAILED": return "身份验证失败，请重新配对"
-            default: return "配对失败：\(code)"
+            case "AUTH_FAILED": return "远程密钥与 Mac 不一致，请在设置里重新填写"
+            case "RATE_LIMITED": return "握手尝试过于频繁，请稍后再试"
+            case "BAD_FRAME": return "握手帧不合法"
+            default: return "握手失败：\(code)"
             }
         }
+    }
+
+    struct Credentials: Sendable {
+        let baseURL: URL
+        let relayURL: URL
+        let room: String
+        let psk: Data
+    }
+
+    struct Presence: Sendable, Equatable {
+        let present: Bool
+        let epoch: UInt64
     }
 
     private enum Inbound {
@@ -54,7 +61,7 @@ actor RelayClient {
         let token: UUID
     }
 
-    let invite: PairInvite
+    let credentials: Credentials
     let deviceId: String
 
     private let session: URLSession
@@ -68,22 +75,25 @@ actor RelayClient {
     private var handshakeToken: UUID?
     private var pending: [String: Pending] = [:]
     private var eventContinuations: [UUID: AsyncStream<JSONValue>.Continuation] = [:]
+    private var presenceContinuations: [UUID: AsyncStream<Presence>.Continuation] = [:]
+    private var latestPresence: Presence?
     private var closedReason: String?
 
-    init(invite: PairInvite, deviceId: String) {
-        self.invite = invite
+    init(credentials: Credentials, deviceId: String) {
+        self.credentials = credentials
         self.deviceId = deviceId
-        let delegate = PinnedTrustDelegate()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = 30
-        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        self.task = session.webSocketTask(with: invite.relayURL)
+        // No delegate: the domain certificate is verified against the system
+        // trust store, so replacing it never requires a new app build.
+        self.session = URLSession(configuration: configuration)
+        self.task = session.webSocketTask(with: credentials.relayURL)
     }
 
     // MARK: - Lifecycle
 
-    /// Opens the WebSocket, joins the room as a terminal and waits for `ready`.
+    /// Opens the WebSocket and joins the room as a terminal.
     func open() async throws {
         guard closedReason == nil else { throw RelayError.closed(closedReason ?? "") }
         task.resume()
@@ -92,7 +102,7 @@ actor RelayClient {
         }
         let hello = RelayFrame(
             type: "hello",
-            room: invite.room,
+            room: credentials.room,
             role: "terminal",
             device: deviceId
         )
@@ -103,132 +113,65 @@ actor RelayClient {
         }
     }
 
-    /// First pairing: needs the one-time code from the QR and waits for the
-    /// desktop confirmation (up to the protocol's 60 s handshake deadline).
-    func pair(deviceName: String) async throws {
-        let device = ProtocolCrypto.newX25519()
-        let ephemeral = ProtocolCrypto.newX25519()
-
-        try await sendPlain(.object([
-            "t": .string("pair_request"),
-            "deviceId": .string(deviceId),
-            "eph": .string(ProtocolCrypto.hexEncode(ephemeral.publicKey)),
-        ]))
-        let response = try await waitApp(kind: "pair_response", timeout: .seconds(30))
-        guard let macEphText = response["macEph"]?.stringValue,
-              let signatureText = response["sig"]?.stringValue
-        else { throw RelayError.badFrame("pair_response fields") }
-        let macEph = try ProtocolCrypto.hexDecode(macEphText)
-        let signature = try ProtocolCrypto.hexDecode(signatureText)
-
-        let transcript = ProtocolCrypto.pairTranscript(
-            room: invite.room,
-            deviceId: deviceId,
-            macEd: invite.macEd,
-            macX: invite.macX,
-            phoneEph: ephemeral.publicKey,
-            macEph: macEph
-        )
-        guard ProtocolCrypto.verifySignature(
-            publicKey: invite.macEd,
-            message: transcript,
-            signature: signature
-        ) else {
-            throw RelayError.handshake("PAIR_SIGNATURE")
-        }
-        let shared = try ProtocolCrypto.sharedSecret(secret: ephemeral.secret, peerPublic: macEph)
-        var channel = try SecureChannel(
-            sharedSecret: shared,
-            transcript: transcript,
-            room: invite.room
-        )
-        self.channel = channel
-
-        let proof = ProtocolCrypto.pairingProof(code: invite.code, transcript: transcript)
-        try await sendEncrypted(.object([
-            "t": .string("pair_confirm"),
-            "proof": .string(ProtocolCrypto.hexEncode(proof)),
-            "static": .string(ProtocolCrypto.hexEncode(device.publicKey)),
-            "name": .string(deviceName),
-        ]))
-
-        let ok = try await waitApp(kind: "pair_ok", timeout: .seconds(55))
-        guard ok["t"]?.stringValue == "pair_ok" else {
-            throw RelayError.handshake(ok["t"]?.stringValue ?? "PAIR_REJECTED")
-        }
-        channel.beginApplication()
-        self.channel = channel
-
-        try KeychainStore.setString(deviceId, account: KeychainStore.Account.deviceId)
-        try KeychainStore.set(device.secret, account: KeychainStore.Account.deviceSecret)
-        try KeychainStore.set(device.publicKey, account: KeychainStore.Account.devicePublic)
-        try KeychainStore.set(invite.macEd, account: KeychainStore.Account.macEd)
-        try KeychainStore.set(invite.macX, account: KeychainStore.Account.macX)
-        try KeychainStore.setString(invite.room, account: KeychainStore.Account.room)
-        try KeychainStore.setString(invite.relayURL.absoluteString, account: KeychainStore.Account.relayURL)
-    }
-
-    /// Reconnect with the stored static key. Throws `DEVICE_UNKNOWN` /
-    /// `DEVICE_REVOKED` as `handshake` errors.
-    func authenticate() async throws {
-        guard let secret = KeychainStore.get(account: KeychainStore.Account.deviceSecret),
-              let publicKey = KeychainStore.get(account: KeychainStore.Account.devicePublic),
-              let macEd = KeychainStore.get(account: KeychainStore.Account.macEd),
-              let macX = KeychainStore.get(account: KeychainStore.Account.macX)
-        else { throw RelayError.handshake("DEVICE_UNKNOWN") }
-
+    /// One v2 handshake: `hs_start` → `hs_reply` → `hs_confirm` → `hs_ok`.
+    /// A fresh ephemeral key is generated here, so every epoch change starts
+    /// from a new transcript.
+    func handshake(deviceName: String) async throws {
+        let name = String(deviceName.prefix(64))
         let ephemeral = ProtocolCrypto.newX25519()
         try await sendPlain(.object([
-            "t": .string("auth_request"),
-            "deviceId": .string(deviceId),
+            "t": .string("hs_start"),
+            "name": .string(name),
             "eph": .string(ProtocolCrypto.hexEncode(ephemeral.publicKey)),
         ]))
-        let response = try await waitApp(kind: "auth_response", timeout: .seconds(30))
-        guard let macEphText = response["macEph"]?.stringValue,
-              let signatureText = response["sig"]?.stringValue
-        else { throw RelayError.badFrame("auth_response fields") }
-        let macEph = try ProtocolCrypto.hexDecode(macEphText)
-        let signature = try ProtocolCrypto.hexDecode(signatureText)
+        let reply = try await waitApp(kind: "hs_reply", timeout: .seconds(10))
+        guard let hostEphText = reply["eph"]?.stringValue,
+              let tagText = reply["tag"]?.stringValue
+        else { throw RelayError.badFrame("hs_reply fields") }
+        let hostEph = try ProtocolCrypto.hexDecode(hostEphText)
+        let hostTag = try ProtocolCrypto.hexDecode(tagText)
 
-        let transcript = ProtocolCrypto.authTranscript(
-            room: invite.room,
+        let transcript = try ProtocolCrypto.handshakeTranscript(
+            room: credentials.room,
             deviceId: deviceId,
-            macEd: macEd,
-            macX: macX,
-            phoneStatic: publicKey,
+            name: name,
             phoneEph: ephemeral.publicKey,
-            macEph: macEph
+            hostEph: hostEph
         )
-        guard ProtocolCrypto.verifySignature(
-            publicKey: macEd,
-            message: transcript,
-            signature: signature
-        ) else {
-            throw RelayError.handshake("AUTH_SIGNATURE")
+        let shared = try ProtocolCrypto.sharedSecret(secret: ephemeral.secret, peerPublic: hostEph)
+        let keys = ProtocolCrypto.deriveKeys(
+            psk: credentials.psk,
+            sharedSecret: shared,
+            transcript: transcript
+        )
+        let expected = ProtocolCrypto.hostTag(kAuth: keys.kAuth, transcript: transcript)
+        guard Self.constantTimeEqual(expected, hostTag) else {
+            throw RelayError.handshake("AUTH_FAILED")
         }
-        // Order is fixed: X25519(phoneEph, macX) || X25519(phoneStatic, macEph).
-        var shared = try ProtocolCrypto.sharedSecret(secret: ephemeral.secret, peerPublic: macX)
-        shared.append(try ProtocolCrypto.sharedSecret(secret: secret, peerPublic: macEph))
-        var channel = try SecureChannel(
+
+        var channel = SecureChannel(
+            psk: credentials.psk,
             sharedSecret: shared,
             transcript: transcript,
-            room: invite.room
+            room: credentials.room
         )
         self.channel = channel
-
+        let phoneTag = ProtocolCrypto.phoneTag(kAuth: keys.kAuth, transcript: transcript)
         try await sendEncrypted(.object([
-            "t": .string("auth_confirm")
+            "t": .string("hs_confirm"),
+            "tag": .string(ProtocolCrypto.hexEncode(phoneTag)),
         ]))
-        let ok = try await waitApp(kind: "auth_ok", timeout: .seconds(30))
-        guard ok["t"]?.stringValue == "auth_ok" else {
-            throw RelayError.handshake(ok["t"]?.stringValue ?? "AUTH_FAILED")
-        }
+        _ = try await waitApp(kind: "hs_ok", timeout: .seconds(10))
         channel.beginApplication()
         self.channel = channel
     }
 
     func close() {
         terminate(reason: "closed by owner")
+    }
+
+    func latestPresenceValue() -> Presence? {
+        latestPresence
     }
 
     // MARK: - RPC and events
@@ -267,8 +210,27 @@ actor RelayClient {
         }
     }
 
+    /// Presence snapshots and changes. The current value is replayed first, so
+    /// a subscriber that starts after `ready` cannot miss the snapshot.
+    func presenceStream() -> AsyncStream<Presence> {
+        AsyncStream { continuation in
+            let id = UUID()
+            if let latest = latestPresence {
+                continuation.yield(latest)
+            }
+            presenceContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removePresenceStream(id) }
+            }
+        }
+    }
+
     private func removeEventStream(_ id: UUID) {
         eventContinuations[id] = nil
+    }
+
+    private func removePresenceStream(_ id: UUID) {
+        presenceContinuations[id] = nil
     }
 
     private func expirePending(id: String, token: UUID) {
@@ -305,6 +267,15 @@ actor RelayClient {
             break
         case "ready":
             resumeHandshake(.relay(frame))
+        case "presence":
+            guard let present = frame.present else {
+                throw RelayError.badFrame("presence without present")
+            }
+            let presence = Presence(present: present, epoch: frame.epoch ?? 0)
+            latestPresence = presence
+            for continuation in presenceContinuations.values {
+                continuation.yield(presence)
+            }
         case "error":
             throw RelayError.relay(frame.code ?? frame.message ?? "INTERNAL")
         case "data":
@@ -332,8 +303,6 @@ actor RelayClient {
             } catch {
                 throw RelayError.crypto(String(describing: error))
             }
-            // The host switches to application traffic right after `pair_ok`
-            // (it sends `todo.config` then), possibly before `pair()` resumes.
             if seq >= 2 { channel.beginApplication() }
             self.channel = channel
             try await route(app: try decodeValue(plaintext))
@@ -377,37 +346,9 @@ actor RelayClient {
             for continuation in eventContinuations.values {
                 continuation.yield(value)
             }
-        case "rpc":
-            try await handleHostRpc(value)
         default:
-            break // Unknown events/methods are ignored (§6.1).
+            break // Unknown events/methods are ignored (§7.1).
         }
-    }
-
-    /// The only host→terminal RPC in v1 is `todo.config`, sent right after
-    /// pairing so the user never types the b-todo key on the phone.
-    private func handleHostRpc(_ value: JSONValue) async throws {
-        guard let id = value["id"]?.stringValue else { return }
-        guard value["method"]?.stringValue == "todo.config",
-              let params = value["params"],
-              let server = params["server"]?.stringValue,
-              let key = params["key"]?.stringValue
-        else {
-            try await sendEncrypted(.object([
-                "t": .string("err"),
-                "id": .string(id),
-                "code": .string("UNKNOWN_METHOD"),
-                "message": .string("unsupported host rpc"),
-            ]))
-            return
-        }
-        try KeychainStore.setString(server, account: KeychainStore.Account.todoServer)
-        try KeychainStore.setString(key, account: KeychainStore.Account.todoKey)
-        try await sendEncrypted(.object([
-            "t": .string("res"),
-            "id": .string(id),
-            "result": .object(["saved": .bool(true)]),
-        ]))
     }
 
     private func decodeValue(_ data: Data) throws -> JSONValue {
@@ -441,7 +382,7 @@ actor RelayClient {
             let part = message[start..<end]
             let frame = RelayFrame(
                 type: "data",
-                room: invite.room,
+                room: credentials.room,
                 role: "terminal",
                 device: deviceId,
                 seq: seq,
@@ -486,9 +427,6 @@ actor RelayClient {
         let actual = value["t"]?.stringValue
         if actual == "hs_error" {
             throw RelayError.handshake(value["code"]?.stringValue ?? "INTERNAL")
-        }
-        if actual == "pair_denied" {
-            throw RelayError.handshake("PAIR_REJECTED")
         }
         guard actual == kind else {
             throw RelayError.badFrame("expected \(kind), got \(actual ?? "unknown")")
@@ -540,6 +478,17 @@ actor RelayClient {
             continuation.finish()
         }
         eventContinuations.removeAll()
+        for continuation in presenceContinuations.values {
+            continuation.finish()
+        }
+        presenceContinuations.removeAll()
+    }
+
+    static func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for (x, y) in zip(a, b) { diff |= x ^ y }
+        return diff == 0
     }
 
     static func randomHex(_ bytes: Int) -> String {

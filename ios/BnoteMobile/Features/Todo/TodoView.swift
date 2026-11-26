@@ -17,7 +17,7 @@ struct TodoView: View {
                 ContentUnavailableView {
                     Label("还没有配置待办", systemImage: "checklist")
                 } description: {
-                    Text("在 Mac 上配对后会自动填入；也可以在设置里手动填写服务器地址和密钥。")
+                    Text("在设置里填写服务基址与待办密钥；Mac 离线时仍可阅读与编辑。")
                 }
             } else {
                 list

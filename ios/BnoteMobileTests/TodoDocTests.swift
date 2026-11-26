@@ -1,8 +1,8 @@
 import XCTest
 @testable import BnoteMobile
 
-/// The document model is the interop contract with the web page and the Mac,
-/// so these cases mirror `b-todo/web/src/todoDoc.test.ts` exactly.
+/// The document model is the interop contract with the Mac; these cases
+/// mirror the Rust daily-sync tests.
 final class TodoDocTests: XCTestCase {
     private let today = "2026-11-19"
 
@@ -122,18 +122,5 @@ final class TodoDocTests: XCTestCase {
         let two = docOf("- [ ] 甲", "- [ ] 乙")
         XCTAssertTrue(try TodoDoc.apply(two, op: .move(identity: "甲", toIndex: 1), today: today)
             .contains("- [ ] 乙\n- [ ] 甲"))
-    }
-
-    func testPairInviteParsingRejectsWrongShapes() throws {
-        let room = String(repeating: "ab", count: 16)
-        let keyHex = String(repeating: "cd", count: 32)
-        let codeHex = String(repeating: "ef", count: 16)
-        let link = "bnote-mobile://pair?v=1&relay=wss%3A%2F%2F101.96.243.197%2Fbnote-relay%2Fws"
-            + "&room=\(room)&mac_ed=\(keyHex)&mac_x=\(keyHex)&code=\(codeHex)&exp=\(Int(Date().timeIntervalSince1970) + 60)"
-        let invite = try PairInvite.parse(link)
-        XCTAssertEqual(invite.room, room)
-        XCTAssertEqual(invite.macEd.count, 32)
-        XCTAssertThrowsError(try PairInvite.parse("https://example.com"))
-        XCTAssertThrowsError(try PairInvite.parse(link.replacingOccurrences(of: "wss%3A", with: "ws%3A")))
     }
 }

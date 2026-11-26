@@ -68,11 +68,8 @@ struct TodoAPI: Sendable {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 120
-        self.session = URLSession(
-            configuration: configuration,
-            delegate: PinnedTrustDelegate(),
-            delegateQueue: nil
-        )
+        // System trust: the service is a normal public-CA HTTPS endpoint.
+        self.session = URLSession(configuration: configuration)
     }
 
     func ping() async throws -> Bool {

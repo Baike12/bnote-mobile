@@ -13,11 +13,11 @@ struct CodeView: View {
     var body: some View {
         Group {
             switch remote.status {
-            case .unpaired:
+            case .unconfigured:
                 ContentUnavailableView {
                     Label("还没有连接 Mac", systemImage: "laptopcomputer.slash")
                 } description: {
-                    Text("在 Mac 的 bnote → 设置 → 远程访问里生成配对二维码，然后在设置页扫描。")
+                    Text("在设置里填写服务基址与远程密钥；密钥在 Mac 的「设置 → 远程访问」里复制。")
                 }
             default:
                 if code.liveId == nil {
@@ -166,9 +166,10 @@ struct CodeView: View {
         case .live: return "已连接 Mac"
         case .connecting: return "正在连接 Mac…"
         case .reconnecting(let reason): return "重新连接：\(reason)"
-        case .revoked: return "设备已被吊销"
+        case .macOffline: return "Mac 离线"
+        case .authFailed: return "远程密钥不一致"
         case .failed(let reason): return reason
-        case .unpaired: return "未配对"
+        case .unconfigured: return "未配置"
         }
     }
 

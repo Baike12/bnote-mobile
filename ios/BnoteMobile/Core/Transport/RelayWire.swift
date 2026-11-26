@@ -2,7 +2,7 @@ import Foundation
 
 /// A JSON value that survives a round trip without a static schema.
 ///
-/// RPC params/results are defined per method in `protocol/v1.md` §6.3 and the
+/// RPC params/results are defined per method in `protocol/v2.md` §7.3 and the
 /// phone only needs a few fields from each; decoding into `Any` would lose
 /// `Sendable`. Numbers decode as `Double` (all wire integers here are below
 /// 2^53: timestamps, sequence numbers, byte lengths).
@@ -105,10 +105,10 @@ enum JSONValue: Codable, Sendable, Equatable {
     }
 }
 
-/// One relay-visible frame (`protocol/v1.md` §3). `payload` and `hostToken`
+/// One relay-visible frame (`protocol/v2.md` §3). `payload` and `hostToken`
 /// stay base64 strings here; only the E2E layer turns payloads into bytes.
 struct RelayFrame: Codable, Sendable {
-    var v: Int = 1
+    var v: Int = 2
     var type: String
     var room: String?
     var role: String?
@@ -122,80 +122,13 @@ struct RelayFrame: Codable, Sendable {
     var payload: String?
     var code: String?
     var message: String?
+    /// Presence only. `Optional(false)` must survive encoding as `false`; the
+    /// synthesized encoder uses `encodeIfPresent`, which does exactly that.
+    var present: Bool?
+    var epoch: UInt64?
 }
 
-/// The QR payload (`protocol/v1.md` §8). The code is one-time; the room and
-/// the Mac keys are long-lived until the next pairing.
-struct PairInvite: Sendable, Equatable {
-    let relayURL: URL
-    let room: String
-    let macEd: Data
-    let macX: Data
-    let code: Data
-    let expiresAt: Date
-
-    enum ParseError: Error, CustomStringConvertible {
-        case malformed(String)
-        var description: String {
-            switch self {
-            case .malformed(let detail): return "invalid pairing code: \(detail)"
-            }
-        }
-    }
-
-    static func parse(_ text: String) throws -> PairInvite {
-        guard let components = URLComponents(string: text),
-              components.scheme == "bnote-mobile",
-              components.host == "pair"
-        else {
-            throw ParseError.malformed("not a bnote pairing link")
-        }
-        var query: [String: String] = [:]
-        for item in components.queryItems ?? [] {
-            if let value = item.value { query[item.name] = value }
-        }
-        guard query["v"] == "1" else { throw ParseError.malformed("unsupported version") }
-        guard let relayText = query["relay"],
-              let relay = URL(string: relayText),
-              relay.scheme == "wss",
-              relay.host != nil
-        else {
-            throw ParseError.malformed("relay must be a wss URL")
-        }
-        guard let room = query["room"], room.count == 32, room.allSatisfy(isLowerHex) else {
-            throw ParseError.malformed("room must be 32 lowercase hex")
-        }
-        func key(_ name: String) throws -> Data {
-            guard let text = query[name], text.count == 64 else {
-                throw ParseError.malformed("\(name) must be 64 hex")
-            }
-            return try ProtocolCrypto.hexDecode(text)
-        }
-        let macEd = try key("mac_ed")
-        let macX = try key("mac_x")
-        guard let codeText = query["code"], codeText.count == 32 else {
-            throw ParseError.malformed("code must be 32 hex")
-        }
-        let code = try ProtocolCrypto.hexDecode(codeText)
-        guard let expText = query["exp"], let exp = Double(expText) else {
-            throw ParseError.malformed("missing expiry")
-        }
-        return PairInvite(
-            relayURL: relay,
-            room: room,
-            macEd: macEd,
-            macX: macX,
-            code: code,
-            expiresAt: Date(timeIntervalSince1970: exp)
-        )
-    }
-
-    private static func isLowerHex(_ character: Character) -> Bool {
-        character.isNumber || ("a"..."f").contains(character)
-    }
-}
-
-/// Reassembles a logical message from 64 KiB chunks (`protocol/v1.md` §3.2).
+/// Reassembles a logical message from 64 KiB chunks (`protocol/v2.md` §5).
 ///
 /// Chunks are not individually authenticated; the AEAD tag of the whole
 /// message is what proves integrity, so a tampered `msgId`/`chunk` fails at

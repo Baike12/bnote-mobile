@@ -140,22 +140,19 @@ final class TodoStore: ObservableObject {
         await ensureContent(day)
     }
 
-    /// Re-reads the key and server from the Keychain so a pairing or a manual
-    /// edit in Settings takes effect.
+    /// Re-reads the key from the Keychain and the base URL from UserDefaults.
+    /// The todo endpoint is always `base + /todo`; there is no separate field.
     func loadConfig() {
-        guard let key = KeychainStore.string(account: KeychainStore.Account.todoKey),
-              let server = KeychainStore.string(account: KeychainStore.Account.todoServer),
-              let url = URL(string: server),
-              url.scheme == "https"
-        else {
+        guard let key = KeychainStore.string(account: KeychainStore.Account.todoKey) else {
             configured = false
             api = nil
             material = nil
             return
         }
+        let base = ServerEndpoints.baseURL()
         let material = TodoCrypto.keyMaterial(key)
         self.material = material
-        self.api = TodoAPI(base: url, token: material.token)
+        self.api = TodoAPI(base: ServerEndpoints.todo(base), token: material.token)
         self.configured = true
         self.unauthorized = false
     }

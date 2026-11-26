@@ -112,7 +112,7 @@ final class CodeStore: ObservableObject {
 
     func bootstrap() async {
         guard let remote else { return }
-        if remote.status == .unpaired { return }
+        if remote.status == .unconfigured { return }
         loading = true
         defer { loading = false }
         do {
@@ -490,8 +490,6 @@ final class CodeStore: ObservableObject {
                     deletions: item["deletions"]?.intValue ?? 0
                 )
             }
-        case "device.revoked":
-            lastError = "这台设备已被 Mac 吊销"
         default:
             break
         }

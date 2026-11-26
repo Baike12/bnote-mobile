@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
 
-/// Every byte-level rule here is fixed by `protocol/v1.md` §5 and locked by
+/// Every byte-level rule here is fixed by `protocol/v2.md` §6 and locked by
 /// the golden vectors in `BnoteMobileTests/Vectors`.
 enum ProtocolCrypto {
-    static let salt = Data("bnote-e2e-v1".utf8)
+    static let roomSalt = Data("bnote-relay-v2".utf8)
+    static let pskSalt = Data("bnote-e2e-v2".utf8)
     static let chunkSize = 64 * 1024
     static let maxMessage = 8 * 1024 * 1024
 
@@ -29,6 +30,35 @@ enum ProtocolCrypto {
         return out
     }
 
+    /// User-entered keys are trimmed and lowercased before decoding.
+    static func parseKey(_ text: String) throws -> Data {
+        let key = try hexDecode(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        guard key.count == 32 else { throw CryptoError("key must be 32 bytes") }
+        return key
+    }
+
+    // MARK: - Derived credentials
+
+    /// `room = HKDF-SHA256(salt "bnote-relay-v2", ikm = key, info "room", 16)`.
+    static func deriveRoom(remoteKey: Data) -> Data {
+        hkdf(ikm: remoteKey, salt: roomSalt, info: "room", count: 16)
+    }
+
+    /// `PSK = HKDF-SHA256(salt "bnote-e2e-v2", ikm = key, info "psk", 32)`.
+    static func derivePSK(remoteKey: Data) -> Data {
+        hkdf(ikm: remoteKey, salt: pskSalt, info: "psk", count: 32)
+    }
+
+    private static func hkdf(ikm: Data, salt: Data, info: String, count: Int) -> Data {
+        let key = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: ikm),
+            salt: salt,
+            info: Data(info.utf8),
+            outputByteCount: count
+        )
+        return key.withUnsafeBytes { Data($0) }
+    }
+
     // MARK: - Transcript
 
     /// `uint32_be(len) || bytes`.
@@ -39,47 +69,24 @@ enum ProtocolCrypto {
         return out
     }
 
-    static func transcript(tag: String, fields: [Data]) -> Data {
-        var input = lp(Data("v1".utf8))
-        input.append(lp(Data(tag.utf8)))
-        for field in fields {
+    /// `TH = SHA256(lp("v2") || lp("handshake") || lp(room) || lp(deviceId) ||
+    /// lp(name) || lp(phoneEphPub) || lp(hostEphPub))`. `room` and `deviceId`
+    /// enter as their raw bytes, not as hex text.
+    static func handshakeTranscript(
+        room: String,
+        deviceId: String,
+        name: String,
+        phoneEph: Data,
+        hostEph: Data
+    ) throws -> Data {
+        let roomBytes = try hexDecode(room)
+        let device = try hexDecode(deviceId)
+        var input = lp(Data("v2".utf8))
+        input.append(lp(Data("handshake".utf8)))
+        for field in [roomBytes, device, Data(name.utf8), phoneEph, hostEph] {
             input.append(lp(field))
         }
         return Data(SHA256.hash(data: input))
-    }
-
-    static func pairTranscript(
-        room: String,
-        deviceId: String,
-        macEd: Data,
-        macX: Data,
-        phoneEph: Data,
-        macEph: Data
-    ) -> Data {
-        transcript(
-            tag: "pair",
-            fields: [
-                Data(room.utf8), Data(deviceId.utf8), macEd, macX, phoneEph, macEph
-            ]
-        )
-    }
-
-    static func authTranscript(
-        room: String,
-        deviceId: String,
-        macEd: Data,
-        macX: Data,
-        phoneStatic: Data,
-        phoneEph: Data,
-        macEph: Data
-    ) -> Data {
-        transcript(
-            tag: "auth",
-            fields: [
-                Data(room.utf8), Data(deviceId.utf8), macEd, macX,
-                phoneStatic, phoneEph, macEph
-            ]
-        )
     }
 
     // MARK: - Keys
@@ -105,41 +112,51 @@ enum ProtocolCrypto {
         Data(HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key)))
     }
 
-    /// HKDF-SHA256(salt = "bnote-e2e-v1", ikm = ss, info = th), then the two
-    /// direction labels via HKDF-Expand.
-    static func deriveKeys(sharedSecret: Data, transcript: Data) throws -> (h2t: Data, t2h: Data) {
-        let master = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: sharedSecret),
-            salt: salt,
-            info: transcript,
-            outputByteCount: 32
+    static func handshakePRK(psk: Data, sharedSecret: Data) -> Data {
+        let prk = HKDF<SHA256>.extract(
+            inputKeyMaterial: SymmetricKey(data: psk + sharedSecret),
+            salt: pskSalt
         )
-        let masterData = master.withUnsafeBytes { Data($0) }
+        return Data(prk)
+    }
+
+    /// PRK → the two direction keys and the tag key, all bound to `TH`.
+    static func deriveKeys(
+        psk: Data,
+        sharedSecret: Data,
+        transcript: Data
+    ) -> (h2t: Data, t2h: Data, kAuth: Data) {
+        let prk = handshakePRK(psk: psk, sharedSecret: sharedSecret)
         return (
-            expand(prk: masterData, label: "bnote|v1|h2t"),
-            expand(prk: masterData, label: "bnote|v1|t2h")
+            expand(prk: prk, info: "bnote|v2|h2t", transcript: transcript),
+            expand(prk: prk, info: "bnote|v2|t2h", transcript: transcript),
+            expand(prk: prk, info: "bnote|v2|auth", transcript: transcript)
         )
     }
 
-    private static func expand(prk: Data, label: String) -> Data {
-        hmac(key: prk, data: Data(label.utf8) + Data([0x01]))
+    private static func expand(prk: Data, info: String, transcript: Data) -> Data {
+        hmac(key: prk, data: Data(info.utf8) + transcript + Data([0x01]))
     }
 
-    static func pairingProof(code: Data, transcript: Data) -> Data {
-        hmac(key: code, data: transcript)
+    static func hostTag(kAuth: Data, transcript: Data) -> Data {
+        tag(kAuth: kAuth, side: "host", transcript: transcript)
     }
 
-    static func verifySignature(publicKey: Data, message: Data, signature: Data) -> Bool {
-        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey) else {
-            return false
-        }
-        return key.isValidSignature(signature, for: message)
+    static func phoneTag(kAuth: Data, transcript: Data) -> Data {
+        tag(kAuth: kAuth, side: "phone", transcript: transcript)
+    }
+
+    private static func tag(kAuth: Data, side: String, transcript: Data) -> Data {
+        var input = lp(Data("v2".utf8))
+        input.append(lp(Data(side.utf8)))
+        input.append(transcript)
+        return hmac(key: kAuth, data: input)
     }
 
     // MARK: - AEAD
 
     static func aad(room: String, sender: String, seq: UInt64) -> Data {
-        Data("bnote|v1|\(room)|\(sender)|\(seq)".utf8)
+        Data("bnote|v2|\(room)|\(sender)|\(seq)".utf8)
     }
 
     static func seal(
@@ -195,7 +212,7 @@ struct CryptoError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-/// The replay window from protocol/v1.md §5.7.
+/// The replay window from protocol/v2.md §6.6.
 struct ReplayWindow {
     private var max: UInt64 = 0
     private var bits: UInt64 = 0
