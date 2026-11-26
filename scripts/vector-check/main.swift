@@ -43,90 +43,47 @@ let arguments = CommandLine.arguments
 let root = URL(fileURLWithPath: arguments.count > 1 ? arguments[1] : "protocol/vectors")
 
 do {
-    let e2e = load(root, "e2e.json")
-    guard let pair = e2e["pair"] as? [String: Any],
-          let auth = e2e["auth"] as? [String: Any]
-    else { fail("e2e.json shape") }
+    // Handshake: remote key → room/PSK → tags.
+    let handshake = load(root, "handshake.json")
+    let remoteKey = hex(handshake, "remoteKey")
+    if ProtocolCrypto.hexEncode(ProtocolCrypto.deriveRoom(remoteKey: remoteKey)) != string(handshake, "room") {
+        fail("room")
+    }
+    let psk = ProtocolCrypto.derivePSK(remoteKey: remoteKey)
+    if ProtocolCrypto.hexEncode(psk) != string(handshake, "psk") { fail("psk") }
 
-    // Pairing.
-    let macEdSeed = hex(pair, "macEdSeed")
-    let macEd = try Curve25519.Signing.PrivateKey(rawRepresentation: macEdSeed)
-        .publicKey.rawRepresentation
-    if ProtocolCrypto.hexEncode(macEd) != string(pair, "macEdPub") { fail("macEd pub") }
-
-    let macXSecret = hex(pair, "macXPriv")
-    let phoneEphSecret = hex(pair, "phoneEphPriv")
-    let macEphSecret = hex(pair, "macEphPriv")
-    let macX = try ProtocolCrypto.x25519Public(secret: macXSecret)
+    let phoneEphSecret = hex(handshake, "phoneEphPriv")
+    let hostEphSecret = hex(handshake, "hostEphPriv")
     let phoneEph = try ProtocolCrypto.x25519Public(secret: phoneEphSecret)
-    let macEph = try ProtocolCrypto.x25519Public(secret: macEphSecret)
-    if ProtocolCrypto.hexEncode(macX) != string(pair, "macXPub") { fail("macX pub") }
+    let hostEph = try ProtocolCrypto.x25519Public(secret: hostEphSecret)
+    if ProtocolCrypto.hexEncode(phoneEph) != string(handshake, "phoneEphPub") { fail("phone eph pub") }
+    if ProtocolCrypto.hexEncode(hostEph) != string(handshake, "hostEphPub") { fail("host eph pub") }
 
-    let pairTH = ProtocolCrypto.pairTranscript(
-        room: string(pair, "room"),
-        deviceId: string(pair, "deviceId"),
-        macEd: macEd,
-        macX: macX,
+    let th = try ProtocolCrypto.handshakeTranscript(
+        room: string(handshake, "room"),
+        deviceId: string(handshake, "deviceId"),
+        name: string(handshake, "name"),
         phoneEph: phoneEph,
-        macEph: macEph
+        hostEph: hostEph
     )
-    if ProtocolCrypto.hexEncode(pairTH) != string(pair, "th") { fail("pair th") }
+    if ProtocolCrypto.hexEncode(th) != string(handshake, "th") { fail("th") }
 
-    let pairSS = try ProtocolCrypto.sharedSecret(secret: phoneEphSecret, peerPublic: macEph)
-    if ProtocolCrypto.hexEncode(pairSS) != string(pair, "ss") { fail("pair ss") }
-    let pairKeys = try ProtocolCrypto.deriveKeys(sharedSecret: pairSS, transcript: pairTH)
-    if ProtocolCrypto.hexEncode(pairKeys.h2t) != string(pair, "h2t") { fail("pair h2t") }
-    if ProtocolCrypto.hexEncode(pairKeys.t2h) != string(pair, "t2h") { fail("pair t2h") }
+    let ss = try ProtocolCrypto.sharedSecret(secret: phoneEphSecret, peerPublic: hostEph)
+    if ProtocolCrypto.hexEncode(ss) != string(handshake, "ss") { fail("ss") }
 
-    let code = hex(pair, "code")
-    let proof = ProtocolCrypto.pairingProof(code: code, transcript: pairTH)
-    if ProtocolCrypto.hexEncode(proof) != string(pair, "proof") { fail("pair proof") }
+    let prk = ProtocolCrypto.handshakePRK(psk: psk, sharedSecret: ss)
+    if ProtocolCrypto.hexEncode(prk) != string(handshake, "prk") { fail("prk") }
 
-    let signature = try Curve25519.Signing.PrivateKey(rawRepresentation: macEdSeed)
-        .signature(for: pairTH)
-    // Ed25519 signatures are verified, not compared byte-for-byte: CryptoKit
-    // randomizes the nonce (hedged signing), so the same key and message yield
-    // a different but equally valid signature than the Go/Rust generator.
-    if !ProtocolCrypto.verifySignature(
-        publicKey: macEd,
-        message: pairTH,
-        signature: hex(pair, "sig")
-    ) { fail("pair sig verify") }
-    if !ProtocolCrypto.verifySignature(publicKey: macEd, message: pairTH, signature: signature) {
-        fail("pair verify")
+    let keys = ProtocolCrypto.deriveKeys(psk: psk, sharedSecret: ss, transcript: th)
+    if ProtocolCrypto.hexEncode(keys.h2t) != string(handshake, "h2t") { fail("h2t") }
+    if ProtocolCrypto.hexEncode(keys.t2h) != string(handshake, "t2h") { fail("t2h") }
+    if ProtocolCrypto.hexEncode(keys.kAuth) != string(handshake, "kAuth") { fail("kAuth") }
+    if ProtocolCrypto.hexEncode(ProtocolCrypto.hostTag(kAuth: keys.kAuth, transcript: th)) != string(handshake, "hostTag") {
+        fail("hostTag")
     }
-
-    // Reconnect.
-    let phoneStaticSecret = hex(auth, "phoneStaticPriv")
-    let phoneStatic = try ProtocolCrypto.x25519Public(secret: phoneStaticSecret)
-    if ProtocolCrypto.hexEncode(phoneStatic) != string(auth, "phoneStaticPub") {
-        fail("phone static pub")
+    if ProtocolCrypto.hexEncode(ProtocolCrypto.phoneTag(kAuth: keys.kAuth, transcript: th)) != string(handshake, "phoneTag") {
+        fail("phoneTag")
     }
-    let authMacX = hex(auth, "macXPub")
-    let authMacEd = hex(auth, "macEdPub")
-    let authPhoneEph = try ProtocolCrypto.x25519Public(secret: phoneEphSecret)
-    let authMacEph = try ProtocolCrypto.x25519Public(secret: macEphSecret)
-    let authTH = ProtocolCrypto.authTranscript(
-        room: string(auth, "room"),
-        deviceId: string(auth, "deviceId"),
-        macEd: authMacEd,
-        macX: authMacX,
-        phoneStatic: phoneStatic,
-        phoneEph: authPhoneEph,
-        macEph: authMacEph
-    )
-    if ProtocolCrypto.hexEncode(authTH) != string(auth, "th") { fail("auth th") }
-    let authSS = try ProtocolCrypto.sharedSecret(secret: phoneEphSecret, peerPublic: authMacX)
-        + ProtocolCrypto.sharedSecret(secret: phoneStaticSecret, peerPublic: authMacEph)
-    if ProtocolCrypto.hexEncode(authSS) != string(auth, "ss") { fail("auth ss") }
-    let authKeys = try ProtocolCrypto.deriveKeys(sharedSecret: authSS, transcript: authTH)
-    if ProtocolCrypto.hexEncode(authKeys.h2t) != string(auth, "h2t") { fail("auth h2t") }
-    if ProtocolCrypto.hexEncode(authKeys.t2h) != string(auth, "t2h") { fail("auth t2h") }
-    if !ProtocolCrypto.verifySignature(
-        publicKey: authMacEd,
-        message: authTH,
-        signature: hex(auth, "sig")
-    ) { fail("auth sig verify") }
 
     // AEAD.
     let aead = load(root, "aead.json")
@@ -137,7 +94,7 @@ do {
         let plaintext = hex(caseObject, "plaintextHex")
         let aad = string(caseObject, "aad")
         let parts = aad.split(separator: "|", omittingEmptySubsequences: false)
-        if parts.count != 5 { fail("aad shape") }
+        if parts.count != 5 || parts[0] != "bnote" || parts[1] != "v2" { fail("aad shape") }
         let room = String(parts[2])
         let sender = String(parts[3])
         guard let seq = UInt64(parts[4]) else { fail("aad seq") }
@@ -177,9 +134,25 @@ do {
         }
     }
 
-    // TLS pin.
-    let pin = load(root, "tls-pin.json")
-    if string(pin, "spkiSha256Base64").isEmpty { fail("pin empty") }
+    // Frames: every documented v2 frame decodes, and presence:false stays false.
+    for frame in (load(root, "frames.json")["frames"] as? [[String: Any]] ?? []) {
+        let name = string(frame, "name")
+        guard let data = string(frame, "json").data(using: .utf8),
+              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { fail("frame \(name)") }
+        guard object["v"] as? Int == 2 else { fail("frame \(name) v") }
+        guard let type = object["type"] as? String else { fail("frame \(name) type") }
+        if type == "presence" {
+            guard let present = object["present"] as? Bool else { fail("frame \(name) present") }
+            if name == "presence-offline" && present { fail("offline presence true") }
+            if name == "presence-online" && !present { fail("online presence false") }
+        }
+        if let token = object["hostToken"] as? String {
+            guard let bytes = Data(base64Encoded: token), bytes.count == 32 else {
+                fail("frame \(name) hostToken")
+            }
+        }
+    }
 
     print("vector-check: all vectors passed")
 } catch {

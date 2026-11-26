@@ -1,4 +1,4 @@
-// Command gen writes the protocol v1 golden vectors.
+// Command gen writes the protocol v2 golden vectors.
 //
 // It is the only writer of protocol/vectors/*.json. Both the Swift and the
 // Rust test suites load the files this command produces; if a value here is
@@ -7,9 +7,9 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -27,50 +27,25 @@ import (
 
 const chunkSize = 65536
 
-type pairVector struct {
+type handshakeVector struct {
+	Note         string `json:"note"`
+	RemoteKey    string `json:"remoteKey"`
 	Room         string `json:"room"`
+	PSK          string `json:"psk"`
 	DeviceID     string `json:"deviceId"`
-	MacEdSeed    string `json:"macEdSeed"`
-	MacEdPub     string `json:"macEdPub"`
-	MacXPriv     string `json:"macXPriv"`
-	MacXPub      string `json:"macXPub"`
+	Name         string `json:"name"`
 	PhoneEphPriv string `json:"phoneEphPriv"`
 	PhoneEphPub  string `json:"phoneEphPub"`
-	MacEphPriv   string `json:"macEphPriv"`
-	MacEphPub    string `json:"macEphPub"`
-	Code         string `json:"code"`
+	HostEphPriv  string `json:"hostEphPriv"`
+	HostEphPub   string `json:"hostEphPub"`
 	TH           string `json:"th"`
 	SS           string `json:"ss"`
-	Master       string `json:"master"`
+	PRK          string `json:"prk"`
 	H2T          string `json:"h2t"`
 	T2H          string `json:"t2h"`
-	Proof        string `json:"proof"`
-	Sig          string `json:"sig"`
-}
-
-type authVector struct {
-	Room            string `json:"room"`
-	DeviceID        string `json:"deviceId"`
-	MacEdPub        string `json:"macEdPub"`
-	MacXPub         string `json:"macXPub"`
-	PhoneStaticPriv string `json:"phoneStaticPriv"`
-	PhoneStaticPub  string `json:"phoneStaticPub"`
-	PhoneEphPriv    string `json:"phoneEphPriv"`
-	PhoneEphPub     string `json:"phoneEphPub"`
-	MacEphPriv      string `json:"macEphPriv"`
-	MacEphPub       string `json:"macEphPub"`
-	TH              string `json:"th"`
-	SS              string `json:"ss"`
-	Master          string `json:"master"`
-	H2T             string `json:"h2t"`
-	T2H             string `json:"t2h"`
-	Sig             string `json:"sig"`
-}
-
-type e2eFile struct {
-	Note string     `json:"note"`
-	Pair pairVector `json:"pair"`
-	Auth authVector `json:"auth"`
+	KAuth        string `json:"kAuth"`
+	HostTag      string `json:"hostTag"`
+	PhoneTag     string `json:"phoneTag"`
 }
 
 type aeadCase struct {
@@ -106,91 +81,114 @@ type replayFile struct {
 	Steps []replayStep `json:"steps"`
 }
 
-type tlsPinFile struct {
-	Note       string `json:"note"`
-	Host       string `json:"host"`
-	SPKISHA256 string `json:"spkiSha256Base64"`
-	CertSHA256 string `json:"certSha256Base64"`
-	NotBefore  string `json:"notBefore"`
-	NotAfter   string `json:"notAfter"`
-	Subject    string `json:"subject"`
-	SAN        string `json:"san"`
+type frameCase struct {
+	Name string `json:"name"`
+	JSON string `json:"json"`
+}
+
+type framesFile struct {
+	Note   string      `json:"note"`
+	Frames []frameCase `json:"frames"`
+}
+
+// presenceFrame is declared with non-omitempty fields so `present:false` is
+// serialized; the relay must never drop it and neither may a client.
+type presenceFrame struct {
+	V       int    `json:"v"`
+	Type    string `json:"type"`
+	Present bool   `json:"present"`
+	Epoch   uint64 `json:"epoch"`
+}
+
+type helloFrame struct {
+	V         int    `json:"v"`
+	Type      string `json:"type"`
+	Room      string `json:"room"`
+	Role      string `json:"role"`
+	Device    string `json:"device"`
+	HostToken string `json:"hostToken,omitempty"`
+}
+
+type readyFrame struct {
+	V      int    `json:"v"`
+	Type   string `json:"type"`
+	Room   string `json:"room"`
+	Role   string `json:"role"`
+	Device string `json:"device"`
+}
+
+type dataFrame struct {
+	V       int    `json:"v"`
+	Type    string `json:"type"`
+	Room    string `json:"room"`
+	Role    string `json:"role"`
+	Device  string `json:"device"`
+	Seq     uint64 `json:"seq"`
+	MsgID   string `json:"msgId"`
+	Chunk   int    `json:"chunk"`
+	Chunks  int    `json:"chunks"`
+	Total   int    `json:"total"`
+	Payload string `json:"payload"`
+}
+
+type errorFrame struct {
+	V       int    `json:"v"`
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 func main() {
 	out := flag.String("out", "..", "output directory")
 	flag.Parse()
 
-	// Test-only keys. They are fixed so the vectors are reproducible; nothing
-	// here is used outside tests.
-	macEdSeed := mustHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-	macEd := ed25519.NewKeyFromSeed(macEdSeed)
-	macEdPub := macEd.Public().(ed25519.PublicKey)
-
-	macXPriv := mustHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+	// Test-only values. They are fixed so the vectors are reproducible;
+	// nothing here is used outside tests.
+	remoteKey := mustHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	deviceID := mustHex("0123456789abcdef0123456789abcdef")
 	phoneEphPriv := mustHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
-	macEphPriv := mustHex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389")
-	phoneStaticPriv := mustHex("a8ae6e5c8b1f3e0a3f4b3d2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f")
+	hostEphPriv := mustHex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389")
+	name := []byte("iPhone")
 
-	room := "00112233445566778899aabbccddeeff"
-	deviceID := "0123456789abcdef0123456789abcdef"
-	code := mustHex("b1946ac92492d2347c6235b4d2611184")
+	room := hkdfLabel(remoteKey, "bnote-relay-v2", "room", 16)
+	psk := hkdfLabel(remoteKey, "bnote-e2e-v2", "psk", 32)
 
-	macXPub := x25519Pub(macXPriv)
 	phoneEphPub := x25519Pub(phoneEphPriv)
-	macEphPub := x25519Pub(macEphPriv)
-	phoneStaticPub := x25519Pub(phoneStaticPriv)
+	hostEphPub := x25519Pub(hostEphPriv)
 
-	thPair := sha256.Sum256(concat(
-		lp([]byte("v1")), lp([]byte("pair")), lp([]byte(room)),
-		lp([]byte(deviceID)), lp(macEdPub), lp(macXPub),
-		lp(phoneEphPub), lp(macEphPub),
+	th := sha256.Sum256(concat(
+		lp([]byte("v2")), lp([]byte("handshake")), lp(room),
+		lp(deviceID), lp(name), lp(phoneEphPub), lp(hostEphPub),
 	))
-	ssPair := x25519(phoneEphPriv, macEphPub)
-	pairMaster, pairH2T, pairT2H := schedule(ssPair, thPair[:])
-	proof := hmacSHA256(code, thPair[:])
-	sigPair := ed25519.Sign(macEd, thPair[:])
+	ss := x25519(phoneEphPriv, hostEphPub)
+	prk := hmacSHA256(pskSalt(), concat(psk, ss))
+	h2t := hkdfExpand(prk, concat([]byte("bnote|v2|h2t"), th[:]))
+	t2h := hkdfExpand(prk, concat([]byte("bnote|v2|t2h"), th[:]))
+	kAuth := hkdfExpand(prk, concat([]byte("bnote|v2|auth"), th[:]))
+	hostTag := hmacSHA256(kAuth, concat(lp([]byte("v2")), lp([]byte("host")), th[:]))
+	phoneTag := hmacSHA256(kAuth, concat(lp([]byte("v2")), lp([]byte("phone")), th[:]))
 
-	thAuth := sha256.Sum256(concat(
-		lp([]byte("v1")), lp([]byte("auth")), lp([]byte(room)),
-		lp([]byte(deviceID)), lp(macEdPub), lp(macXPub),
-		lp(phoneStaticPub), lp(phoneEphPub), lp(macEphPub),
-	))
-	ssAuth := concat(x25519(phoneEphPriv, macXPub), x25519(phoneStaticPriv, macEphPub))
-	authMaster, authH2T, authT2H := schedule(ssAuth, thAuth[:])
-	sigAuth := ed25519.Sign(macEd, thAuth[:])
-
-	e2e := e2eFile{
-		Note: "Test-only keys. All values are lowercase hex. lp(x)=uint32_be(len)||x.",
-		Pair: pairVector{
-			Room: room, DeviceID: deviceID,
-			MacEdSeed: hex.EncodeToString(macEdSeed), MacEdPub: hex.EncodeToString(macEdPub),
-			MacXPriv: hex.EncodeToString(macXPriv), MacXPub: hex.EncodeToString(macXPub),
-			PhoneEphPriv: hex.EncodeToString(phoneEphPriv), PhoneEphPub: hex.EncodeToString(phoneEphPub),
-			MacEphPriv: hex.EncodeToString(macEphPriv), MacEphPub: hex.EncodeToString(macEphPub),
-			Code: hex.EncodeToString(code),
-			TH:   hex.EncodeToString(thPair[:]), SS: hex.EncodeToString(ssPair),
-			Master: hex.EncodeToString(pairMaster), H2T: hex.EncodeToString(pairH2T), T2H: hex.EncodeToString(pairT2H),
-			Proof: hex.EncodeToString(proof), Sig: hex.EncodeToString(sigPair),
-		},
-		Auth: authVector{
-			Room: room, DeviceID: deviceID,
-			MacEdPub: hex.EncodeToString(macEdPub), MacXPub: hex.EncodeToString(macXPub),
-			PhoneStaticPriv: hex.EncodeToString(phoneStaticPriv), PhoneStaticPub: hex.EncodeToString(phoneStaticPub),
-			PhoneEphPriv: hex.EncodeToString(phoneEphPriv), PhoneEphPub: hex.EncodeToString(phoneEphPub),
-			MacEphPriv: hex.EncodeToString(macEphPriv), MacEphPub: hex.EncodeToString(macEphPub),
-			TH: hex.EncodeToString(thAuth[:]), SS: hex.EncodeToString(ssAuth),
-			Master: hex.EncodeToString(authMaster), H2T: hex.EncodeToString(authH2T), T2H: hex.EncodeToString(authT2H),
-			Sig: hex.EncodeToString(sigAuth),
-		},
+	handshake := handshakeVector{
+		Note: "Test-only values. All values are lowercase hex. lp(x)=uint32_be(len)||x.",
+		RemoteKey: hex.EncodeToString(remoteKey), Room: hex.EncodeToString(room),
+		PSK: hex.EncodeToString(psk), DeviceID: hex.EncodeToString(deviceID), Name: string(name),
+		PhoneEphPriv: hex.EncodeToString(phoneEphPriv), PhoneEphPub: hex.EncodeToString(phoneEphPub),
+		HostEphPriv: hex.EncodeToString(hostEphPriv), HostEphPub: hex.EncodeToString(hostEphPub),
+		TH: hex.EncodeToString(th[:]), SS: hex.EncodeToString(ss), PRK: hex.EncodeToString(prk),
+		H2T: hex.EncodeToString(h2t), T2H: hex.EncodeToString(t2h), KAuth: hex.EncodeToString(kAuth),
+		HostTag: hex.EncodeToString(hostTag), PhoneTag: hex.EncodeToString(phoneTag),
 	}
+
+	roomHex := hex.EncodeToString(room)
+	deviceHex := hex.EncodeToString(deviceID)
+	hostToken := bytes.Repeat([]byte{0x2a}, 32)
 
 	aead := aeadFile{
 		Note: "ChaCha20-Poly1305. sealedHex is nonce||ciphertext||tag, the bytes that are fragmented.",
 		Cases: []aeadCase{
-			aeadVector("text-delta", pairH2T, "host", 2, []byte(`{"t":"evt","name":"agent.event","data":{"sessionId":"0123456789abcdef0123456789abcdef","eventSeq":1,"event":{"type":"text_delta","text":"你好"}}}`), "c0ffee000102030405060708"),
-			aeadVector("rpc", pairT2H, "terminal", 2, []byte(`{"t":"rpc","id":"00112233445566778899aabbccddeeff","method":"sessions.send","params":{"liveId":"fedcba98765432100123456789abcdef","text":"hi","clientId":"11112222333344445555666677778888"}}`), "0badf00d0e0f101112131415"),
-			aeadVector("empty-json-object", authH2T, "host", 7, []byte(`{}`), "deadbeefcafebabe00000001"),
+			aeadVector("text-delta", h2t, roomHex, "host", 2, []byte(`{"t":"evt","name":"agent.event","data":{"sessionId":"0123456789abcdef0123456789abcdef","eventSeq":1,"event":{"type":"text_delta","text":"你好"}}}`), "c0ffee000102030405060708"),
+			aeadVector("rpc", t2h, roomHex, "terminal", 2, []byte(`{"t":"rpc","id":"00112233445566778899aabbccddeeff","method":"sessions.send","params":{"liveId":"fedcba98765432100123456789abcdef","text":"hi","clientId":"11112222333344445555666677778888"}}`), "0badf00d0e0f101112131415"),
+			aeadVector("empty-json-object", h2t, roomHex, "host", 7, []byte(`{}`), "deadbeefcafebabe00000001"),
 		},
 	}
 
@@ -216,27 +214,33 @@ func main() {
 		replay.Steps = append(replay.Steps, replayStep{seq, win.accept(seq)})
 	}
 
-	tlsPin := tlsPinFile{
-		Note:       "Leaf certificate currently served on 443 by the VPS. Regenerate with scripts/pin-cert.sh after rotation.",
-		Host:       "101.96.243.197",
-		SPKISHA256: "2648Yf8zvduIfHI6XtUPuaonp5tsE9cympnKVptI2h8=",
-		CertSHA256: "gk1CHYKxrWYDDp5OnFTabWOPHwtqVHjFWxXCyUzTytU=",
-		NotBefore:  "2026-09-23T16:17:40Z",
-		NotAfter:   "2027-10-25T16:17:40Z",
-		Subject:    "CN=101.96.243.197, O=LexQA",
-		SAN:        "IP:101.96.243.197, IP:127.0.0.1, DNS:localhost",
+	frames := framesFile{
+		Note: "Each json is one WebSocket text frame. Decoders must accept every entry; encoders must emit present:false for the offline presence frame.",
+		Frames: []frameCase{
+			jsonFrame("hello-terminal", helloFrame{V: 2, Type: "hello", Room: roomHex, Role: "terminal", Device: deviceHex}),
+			jsonFrame("hello-host", helloFrame{V: 2, Type: "hello", Room: roomHex, Role: "host", Device: deviceHex, HostToken: base64.StdEncoding.EncodeToString(hostToken)}),
+			jsonFrame("ready-terminal", readyFrame{V: 2, Type: "ready", Room: roomHex, Role: "terminal", Device: deviceHex}),
+			jsonFrame("presence-online", presenceFrame{V: 2, Type: "presence", Present: true, Epoch: 3}),
+			jsonFrame("presence-offline", presenceFrame{V: 2, Type: "presence", Present: false, Epoch: 3}),
+			jsonFrame("data-terminal", dataFrame{
+				V: 2, Type: "data", Room: roomHex, Role: "terminal", Device: deviceHex,
+				Seq: 2, MsgID: "00112233445566778899aabbccddeeff",
+				Chunk: 0, Chunks: 1, Total: 3, Payload: base64.StdEncoding.EncodeToString([]byte{1, 2, 3}),
+			}),
+			jsonFrame("error-auth-failed", errorFrame{V: 2, Type: "error", Code: "AUTH_FAILED", Message: "host token mismatch"}),
+		},
 	}
 
 	files := map[string]any{
-		"e2e.json":  e2e,
-		"aead.json": aead,
+		"handshake.json": handshake,
+		"aead.json":      aead,
 		"fragment.json": struct {
 			Note  string         `json:"note"`
 			Chunk int            `json:"chunkSize"`
 			Cases []fragmentCase `json:"cases"`
 		}{"chunkSize is fixed; a message must never be split on another boundary.", chunkSize, fragments},
-		"replay.json":  replay,
-		"tls-pin.json": tlsPin,
+		"replay.json": replay,
+		"frames.json": frames,
 	}
 
 	sums := map[string]string{}
@@ -262,7 +266,7 @@ func main() {
 	manifest := struct {
 		Version int               `json:"version"`
 		Files   map[string]string `json:"files"`
-	}{1, sums}
+	}{2, sums}
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		fail("marshal manifest: %v", err)
@@ -275,6 +279,14 @@ func main() {
 	for _, name := range names {
 		fmt.Printf("  %-14s %s\n", name, sums[name])
 	}
+}
+
+func jsonFrame(name string, v any) frameCase {
+	data, err := json.Marshal(v)
+	if err != nil {
+		fail("marshal frame %s: %v", name, err)
+	}
+	return frameCase{Name: name, JSON: string(data)}
 }
 
 type replayWindow struct {
@@ -308,13 +320,13 @@ func (w *replayWindow) accept(seq uint64) bool {
 	return true
 }
 
-func aeadVector(name string, key []byte, sender string, seq uint64, plaintext []byte, nonceHex string) aeadCase {
+func aeadVector(name string, key []byte, room, sender string, seq uint64, plaintext []byte, nonceHex string) aeadCase {
 	nonce := mustHex(nonceHex)
 	aead, err := chacha20poly1305.New(key)
 	if err != nil {
 		fail("aead: %v", err)
 	}
-	aad := fmt.Sprintf("bnote|v1|%s|%s|%d", "00112233445566778899aabbccddeeff", sender, seq)
+	aad := fmt.Sprintf("bnote|v2|%s|%s|%d", room, sender, seq)
 	sealed := aead.Seal(nil, nonce, plaintext, []byte(aad))
 	ct, tag := sealed[:len(sealed)-16], sealed[len(sealed)-16:]
 	return aeadCase{
@@ -326,16 +338,17 @@ func aeadVector(name string, key []byte, sender string, seq uint64, plaintext []
 	}
 }
 
-func schedule(ss, th []byte) (master, h2t, t2h []byte) {
-	// protocol/v1.md §5.5: salt is the fixed label, info is the transcript hash.
-	reader := hkdf.New(sha256.New, ss, []byte("bnote-e2e-v1"), th)
-	master = make([]byte, 32)
-	if _, err := io.ReadFull(reader, master); err != nil {
-		fail("hkdf master: %v", err)
+func pskSalt() []byte { return []byte("bnote-e2e-v2") }
+
+// hkdfLabel is HKDF-SHA256(salt, ikm, info, L) as defined in protocol/v2.md
+// §6.2: the salt is the ASCII label, the info is the field name.
+func hkdfLabel(ikm []byte, salt, info string, length int) []byte {
+	out := make([]byte, length)
+	r := hkdf.New(sha256.New, ikm, []byte(salt), []byte(info))
+	if _, err := io.ReadFull(r, out); err != nil {
+		fail("hkdf %q: %v", info, err)
 	}
-	h2t = hkdfExpand(master, []byte("bnote|v1|h2t"))
-	t2h = hkdfExpand(master, []byte("bnote|v1|t2h"))
-	return
+	return out
 }
 
 func hkdfExpand(prk, info []byte) []byte {
