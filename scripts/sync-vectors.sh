@@ -5,9 +5,9 @@
 #   ./scripts/sync-vectors.sh --check         # verify only, never write
 #   ./scripts/sync-vectors.sh <dir> [<dir>…]  # copy to explicit targets
 #
-# Targets: bnote's Rust tests, bnote-mobile's iOS test bundle, and the Go relay
-# tests. A hash mismatch means a vector was edited by hand instead of
-# regenerated with `protocol/vectors/gen`.
+# Targets: bnote's Rust tests and bnote-mobile's iOS test bundle. A hash
+# mismatch means a vector was edited by hand instead of regenerated with
+# `scripts/gen-vectors.sh`.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

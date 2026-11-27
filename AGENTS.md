@@ -63,7 +63,9 @@ plus ephemeral X25519 (HKDF-SHA256, ChaCha20-Poly1305).
 `protocol/v2.md` is the contract. Any wire change updates:
 
 1. `protocol/v2.md`
-2. `protocol/vectors/gen/main.go`, then regenerate the vectors and the manifest
+2. `protocol/vectors/gen/main.swift`, then `./scripts/gen-vectors.sh` and
+   `./scripts/sync-vectors.sh` (regenerating unchanged inputs must leave
+   `git diff protocol/vectors` empty)
 3. the Swift tests and the Rust tests (both load the same files)
 
 Key rules: `room` and `deviceId` enter the transcript as raw bytes; tags use
@@ -79,6 +81,7 @@ swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift scripts/vector-check/mai
 swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift ios/BnoteMobile/Core/Transport/RelayWire.swift scripts/wire-check/main.swift -o /tmp/wire-check && /tmp/wire-check protocol/vectors
 swiftc ios/BnoteMobile/Core/Todo/TodoDoc.swift scripts/todo-doc-check/main.swift -o /tmp/todo-doc-check && /tmp/todo-doc-check
 swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift ios/BnoteMobile/Core/Todo/TodoCrypto.swift scripts/todo-crypto-check/main.swift -o /tmp/todo-crypto-check && /tmp/todo-crypto-check
+./scripts/gen-vectors.sh        # rewrite protocol/vectors (Swift + CryptoKit)
 ./scripts/sync-vectors.sh --check
 
 # iOS (after Xcode 16.4; first run: `xcodebuild -downloadPlatform iOS`)

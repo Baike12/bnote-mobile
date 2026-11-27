@@ -56,6 +56,9 @@ swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift ios/BnoteMobile/Core/Tra
 swiftc ios/BnoteMobile/Core/Todo/TodoDoc.swift scripts/todo-doc-check/main.swift -o /tmp/todo-doc-check && /tmp/todo-doc-check
 swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift ios/BnoteMobile/Core/Todo/TodoCrypto.swift scripts/todo-crypto-check/main.swift -o /tmp/todo-crypto-check && /tmp/todo-crypto-check
 
+# 重新生成协议向量（Swift + CryptoKit；输入不变时产出逐字节相同）
+./scripts/gen-vectors.sh
+
 # 向量同步到 Rust 与 iOS 测试 bundle（--check 只校验不写）
 ./scripts/sync-vectors.sh --check
 
