@@ -1,4 +1,5 @@
-// Mirrors `b-todo/web/src/todoDoc.test.ts`; the web page is the spec.
+// Checks the daily document model against the fixed template shared with the
+// Mac app (`bnote/src/daily/model.ts`, locked down by its model.test.ts).
 //
 //   swiftc ios/BnoteMobile/Core/Todo/TodoDoc.swift \
 //          scripts/todo-doc-check/main.swift -o /tmp/todo-doc-check
@@ -25,7 +26,7 @@ func expect(_ condition: Bool, _ message: String) {
 do {
     let doc = docOf("- [ ] 买牛奶", "- [x] 写周报 ✅ 2026-11-18", "- 无勾选的普通项")
     let region = TodoDoc.parseDailyRegion(doc.components(separatedBy: "\n"))
-    expect(region.headerEnd == 1, "headerEnd")
+    expect(region.anchor == 1, "anchor")
     expect(region.entries == [
         .init(start: 3, end: 3),
         .init(start: 4, end: 4),
@@ -48,6 +49,50 @@ do {
     expect(entries.map(\.identity) == ["买牛奶", "写周报"], "identities")
     expect(entries.map(\.done) == [false, true], "done")
     expect(entries[1].boxed, "boxed")
+}
+
+// entriesOf: nested items
+do {
+    let doc = "# 2026-11-19\n\n- [ ] 买牛奶\n  - [ ] 优惠时段去\n  - [x] 带购物袋 ✅ 2026-11-18\n    - [ ] 布袋\n- [ ] 写周报"
+    let entries = TodoDoc.entriesOf(doc.components(separatedBy: "\n"))
+    expect(entries.count == 2, "top-level count")
+    expect(entries[0].children.map(\.identity) == ["优惠时段去", "带购物袋"], "children identities")
+    expect(entries[0].children.map(\.done) == [false, true], "children done")
+    expect(entries[0].children[1].children.map(\.identity) == ["布袋"], "grandchildren")
+    expect(entries[0].children[0].parentIdentity == "买牛奶", "child parent identity")
+    expect(entries[0].children[1].parentIdentity == "买牛奶", "nested child parent identity")
+    expect(entries[0].children[1].children[0].parentIdentity == "带购物袋", "grandchild parent identity")
+}
+
+// Sub-item operations (mobile-only; the document text stays plain markdown).
+do {
+    let doc = "# 2026-11-19\n\n- [ ] 买牛奶\n  - [ ] 优惠时段去\n  - [x] 带购物袋 ✅ 2026-11-18\n    - [ ] 布袋\n- [ ] 写周报\n\n正文"
+
+    let toggled = try TodoDoc.toggleEntry(doc, identity: "优惠时段去", parent: "买牛奶", done: true, today: today)
+    expect(toggled.contains("  - [x] 优惠时段去 ✅ \(today)"), "toggle child keeps indent")
+    expect(toggled.contains("- [ ] 买牛奶"), "toggle child leaves the parent")
+
+    let edited = try TodoDoc.editEntry(doc, identity: "优惠时段去", parent: "买牛奶", newText: "随时去")
+    expect(edited.contains("  - [ ] 随时去"), "edit child")
+
+    let deleted = try TodoDoc.deleteEntry(doc, identity: "带购物袋", parent: "买牛奶")
+    expect(!deleted.contains("带购物袋") && !deleted.contains("布袋"), "delete child takes its subtree")
+    expect(deleted.contains("  - [ ] 优惠时段去"), "delete child keeps the sibling")
+    expect(deleted.contains("- [ ] 写周报"), "delete child keeps other top-level entries")
+
+    let added = TodoDoc.addChildEntry(doc, parent: "买牛奶", text: "顺便取快递")
+    expect(added.contains("  - [ ] 顺便取快递\n- [ ] 写周报"), "add child appends under its parent")
+    let nested = TodoDoc.addChildEntry(doc, parent: "带购物袋", text: "两个")
+    expect(nested.contains("    - [ ] 两个\n- [ ] 写周报"), "add grandchild under a nested parent")
+    expect(
+        TodoDoc.addChildEntry(doc, parent: "写周报", text: "先列提纲").contains("- [ ] 写周报\n  - [ ] 先列提纲"),
+        "add child to a childless entry"
+    )
+
+    do {
+        _ = try TodoDoc.toggleEntry(doc, identity: "布袋", parent: "买牛奶", done: true, today: today)
+        fail("a grandchild is not a direct child of the root")
+    } catch {}
 }
 
 // toggleEntry
@@ -74,21 +119,53 @@ do {
     } catch {}
 }
 
-// addEntry
+// The fixed template (shared with the Mac app's daily model)
+func templated(_ today: [String] = [], _ temp: [String] = [], _ history: [String] = []) -> String {
+    var lines = ["# 2026-11-19", "", "# 待办", "", "## 今日待办"]
+    if !today.isEmpty { lines.append(contentsOf: today) }
+    lines.append(contentsOf: ["", "## 临时待办"])
+    if !temp.isEmpty { lines.append(contentsOf: temp) }
+    lines.append(contentsOf: ["", "## 历史待办"])
+    if !history.isEmpty { lines.append(contentsOf: history) }
+    lines.append(contentsOf: ["", "# 足迹", ""])
+    return lines.joined(separator: "\n")
+}
+
 do {
-    let doc = docOf("- [ ] 买牛奶")
-    expect(TodoDoc.addEntry(doc, text: "取快递", position: .append).contains("- [ ] 买牛奶\n- [ ] 取快递"), "append")
-    expect(TodoDoc.addEntry(doc, text: "取快递", position: .prepend).contains("- [ ] 取快递\n- [ ] 买牛奶"), "prepend")
+    expect(TodoDoc.dailyScaffold(day: "2026-11-19") == templated(), "scaffold is the fixed template")
+    let doc = templated(["- [ ] 甲"], ["- [ ] 随手记"], ["- [ ] 昨天没做完"])
+    let all = doc.components(separatedBy: "\n")
+    expect(TodoDoc.parseDailyDoc(all).shell != nil, "template shell")
+    expect(TodoDoc.entriesOf(all, section: .today).map(\.identity) == ["甲"], "today list")
+    expect(TodoDoc.entriesOf(all, section: .temp).map(\.identity) == ["随手记"], "temp list")
+    expect(TodoDoc.entriesOf(all, section: .history).map(\.identity) == ["昨天没做完"], "history list")
+    expect(TodoDoc.entriesOf(all).map(\.section) == [.today, .temp, .history], "every section in order")
 }
 do {
-    expect(TodoDoc.addEntry("", text: "第一条", position: .append) == "- [ ] 第一条\n", "empty scaffold")
-    expect(TodoDoc.addEntry("# 2026-11-19\n", text: "第一条", position: .append) == "# 2026-11-19\n\n- [ ] 第一条\n", "header scaffold")
+    let doc = "# 2026-11-19\n\n# 1 待办\n\n## 1.1 今日待办\n\n- [ ] 甲\n\n"
+        + "## 1.2 临时待办\n\n## 1.3 历史待办\n\n# 2 足迹\n"
+    expect(TodoDoc.parseDailyDoc(doc.components(separatedBy: "\n")).shell != nil, "numbered headings")
+}
+
+// addEntry: quick capture lands in 临时待办, upgrading an older note in place.
+do {
+    let legacy = "# 2026-11-19\n\n- [ ] 甲\n\n下午写点别的。"
+    let out = TodoDoc.addEntry(legacy, text: "随手记", day: "2026-11-19")
+    expect(
+        out == "# 2026-11-19\n\n# 待办\n\n## 今日待办\n\n- [ ] 甲\n\n## 临时待办\n- [ ] 随手记\n\n## 历史待办\n\n# 足迹\n\n下午写点别的。",
+        "legacy upgrade + temp capture: \(out)"
+    )
 }
 do {
-    let doc = "# 2026-11-19\n\n今天想做的事：\n- 记录一下"
-    let head = TodoDoc.addEntry(doc, text: "第一条", position: .append)
-        .components(separatedBy: "\n").prefix(3).joined(separator: "\n")
-    expect(head == "# 2026-11-19\n\n- [ ] 第一条", "insert after header")
+    expect(
+        TodoDoc.addEntry("", text: "第一条", day: "2026-11-19") == templated([], ["- [ ] 第一条"]),
+        "add on an empty day creates the template"
+    )
+    expect(
+        TodoDoc.addEntry(templated(["- [ ] 甲"], ["- [ ] 随手记"]), text: "新的", day: "2026-11-19")
+            == templated(["- [ ] 甲"], ["- [ ] 随手记", "- [ ] 新的"]),
+        "add appends to the temp list"
+    )
 }
 
 // moveEntry
@@ -103,6 +180,26 @@ do {
     expect(child != nil && first != nil, "subtree moves")
     expect(moved.contains("  - 子项"), "subtree text kept")
     expect(TodoDoc.moveEntry(doc, identity: "乙", toIndex: 1) == doc, "same index is a no-op")
+
+    let lists = templated(["- [ ] 甲", "- [ ] 乙"], ["- [ ] 丙"])
+    expect(
+        TodoDoc.moveEntry(lists, identity: "甲", toIndex: 1, section: .today)
+            == templated(["- [ ] 乙", "- [ ] 甲"], ["- [ ] 丙"]),
+        "move stays inside its list"
+    )
+}
+
+// Section-scoped ops
+do {
+    let doc = templated(["- [ ] 甲"], ["- [ ] 甲"])
+    let toggled = try TodoDoc.toggleEntry(doc, identity: "甲", section: .temp, done: true, today: today)
+    let all = toggled.components(separatedBy: "\n")
+    expect(TodoDoc.entriesOf(all, section: .today).map(\.done) == [false], "today untouched")
+    expect(TodoDoc.entriesOf(all, section: .temp).map(\.done) == [true], "temp toggled")
+
+    let moved = templated([], ["- [ ] 甲"])
+    let landed = try TodoDoc.toggleEntry(moved, identity: "甲", section: .today, done: true, today: today)
+    expect(landed.contains("- [x] 甲 ✅ \(today)"), "a missing section falls back to the other lists")
 }
 
 // editEntry
@@ -130,12 +227,17 @@ do {
 // applyOp
 do {
     let doc = docOf("- [ ] 甲")
-    expect(try TodoDoc.apply(doc, op: .add(text: "新项"), today: today).contains("- [ ] 新项"), "apply add")
-    expect(try TodoDoc.apply(doc, op: .toggle(identity: "甲", done: true), today: today).contains("- [x] 甲 ✅"), "apply toggle")
-    expect(try TodoDoc.apply(doc, op: .edit(identity: "甲", newText: "乙"), today: today).contains("[ ] 乙"), "apply edit")
-    expect(try TodoDoc.apply(doc, op: .delete(identity: "甲"), today: today).contains("甲") == false, "apply delete")
+    expect(try TodoDoc.apply(doc, op: .add(text: "新项"), day: today, today: today)
+        .contains("## 临时待办\n- [ ] 新项"), "apply add")
+    expect(try TodoDoc.apply(doc, op: .toggle(identity: "甲", done: true), day: today, today: today)
+        .contains("- [x] 甲 ✅"), "apply toggle")
+    expect(try TodoDoc.apply(doc, op: .edit(identity: "甲", newText: "乙"), day: today, today: today)
+        .contains("[ ] 乙"), "apply edit")
+    expect(try TodoDoc.apply(doc, op: .delete(identity: "甲"), day: today, today: today)
+        .contains("甲") == false, "apply delete")
     let two = docOf("- [ ] 甲", "- [ ] 乙")
-    expect(try TodoDoc.apply(two, op: .move(identity: "甲", toIndex: 1), today: today).contains("- [ ] 乙\n- [ ] 甲"), "apply move")
+    expect(try TodoDoc.apply(two, op: .move(identity: "甲", toIndex: 1), day: today, today: today)
+        .contains("- [ ] 乙\n- [ ] 甲"), "apply move")
 }
 
 // todayStamp

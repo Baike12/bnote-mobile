@@ -9,5 +9,8 @@ DerivedData/
 .build/
 .swiftpm/
 
+# Local design mockups, not shipped.
+design/
+
 # macOS
 .DS_Store

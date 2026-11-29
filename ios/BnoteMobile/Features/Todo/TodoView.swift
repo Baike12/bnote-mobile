@@ -6,10 +6,28 @@ import SwiftUI
 struct TodoView: View {
     @EnvironmentObject private var todo: TodoStore
     @State private var newText = ""
-    @State private var editing: TodoDoc.Entry?
-    @State private var editText = ""
+    @State private var editor: Editor?
+    @State private var editorText = ""
+    @State private var collapsed: Set<String> = []
     @State private var confirmForcePush = false
     @State private var showSyncMenu = false
+
+    /// The three lists of the fixed daily template, in document order.
+    private let sections: [TodoDoc.Section] = [.today, .temp, .history]
+
+    /// The one text prompt the screen uses, for both editing an item and adding
+    /// a child to it.
+    private enum Editor: Equatable {
+        case edit(TodoDoc.Entry)
+        case addChild(TodoDoc.Entry)
+
+        var title: String {
+            switch self {
+            case .edit: return "编辑待办"
+            case .addChild: return "添加子待办"
+            }
+        }
+    }
 
     var body: some View {
         Group {
@@ -31,17 +49,22 @@ struct TodoView: View {
         .safeAreaInset(edge: .bottom) {
             if todo.configured { addBar }
         }
-        .alert("编辑待办", isPresented: Binding(
-            get: { editing != nil },
-            set: { if !$0 { editing = nil } }
+        .alert(editor?.title ?? "", isPresented: Binding(
+            get: { editor != nil },
+            set: { if !$0 { editor = nil } }
         )) {
-            TextField("内容", text: $editText)
-            Button("取消", role: .cancel) { editing = nil }
+            TextField("内容", text: $editorText)
+            Button("取消", role: .cancel) { editor = nil }
             Button("保存") {
-                if let entry = editing {
-                    Task { await todo.edit(entry, newText: editText) }
+                guard let target = editor else { return }
+                let text = editorText
+                editor = nil
+                switch target {
+                case .edit(let entry):
+                    Task { await todo.edit(entry, newText: text) }
+                case .addChild(let parent):
+                    Task { await todo.addChild(to: parent, text: text) }
                 }
-                editing = nil
             }
         }
         .confirmationDialog(
@@ -63,26 +86,9 @@ struct TodoView: View {
     private var list: some View {
         List {
             Section {
-                if todo.entries.isEmpty {
-                    Text("今天还没有待办。")
+                if todo.isEmpty {
+                    Text("这一天还没有待办。")
                         .foregroundStyle(.secondary)
-                }
-                ForEach(todo.entries) { entry in
-                    row(entry)
-                }
-                .onMove { source, destination in
-                    guard let from = source.first else { return }
-                    var target = destination
-                    if target > from { target -= 1 }
-                    let entries = todo.entries
-                    guard from < entries.count, target < entries.count else { return }
-                    Task { await todo.move(entries[from], toIndex: target) }
-                }
-                .onDelete { offsets in
-                    let entries = todo.entries
-                    for index in offsets where index < entries.count {
-                        Task { await todo.delete(entries[index]) }
-                    }
                 }
             } header: {
                 HStack {
@@ -97,45 +103,129 @@ struct TodoView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            ForEach(sections, id: \.self) { section in
+                Section {
+                    let entries = todo.entries(in: section)
+                    ForEach(entries) { entry in
+                        entryBlock(entry)
+                    }
+                    .onMove { source, destination in
+                        guard let from = source.first else { return }
+                        var target = destination
+                        if target > from { target -= 1 }
+                        let entries = todo.entries(in: section)
+                        guard from < entries.count, target < entries.count else { return }
+                        Task { await todo.move(entries[from], toIndex: target) }
+                    }
+                    .onDelete { offsets in
+                        let entries = todo.entries(in: section)
+                        for index in offsets where index < entries.count {
+                            Task { await todo.delete(entries[index]) }
+                        }
+                    }
+                } header: {
+                    Text(section.heading)
+                }
+            }
         }
         .listStyle(.insetGrouped)
     }
 
-    private func row(_ entry: TodoDoc.Entry) -> some View {
-        Button {
-            Task { await todo.toggle(entry) }
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Image(systemName: entry.done ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(entry.done ? Color.accentColor : Color.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.text)
-                        .strikethrough(entry.done)
-                        .foregroundStyle(entry.done ? .secondary : .primary)
-                    if !entry.children.isEmpty {
-                        Text(entry.children.joined(separator: "\n"))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
+    /// A top-level entry and every nested line below it. The nested rows share
+    /// one `List` row so drag-reorder and swipe-delete keep acting on the whole
+    /// block, exactly as `TodoDoc.moveEntry`/`deleteEntry` do.
+    private func entryBlock(_ entry: TodoDoc.Entry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(flattened(entry, level: 0)) { item in
+                itemRow(item)
             }
         }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("编辑", systemImage: "pencil") {
-                editText = entry.text
-                editing = entry
+        .padding(.vertical, 2)
+    }
+
+    private struct ItemRow: Identifiable {
+        let entry: TodoDoc.Entry
+        let level: Int
+        var id: String { entry.id }
+    }
+
+    private func flattened(_ entry: TodoDoc.Entry, level: Int) -> [ItemRow] {
+        var rows = [ItemRow(entry: entry, level: level)]
+        guard !collapsed.contains(entry.id) else { return rows }
+        for child in entry.children {
+            rows.append(contentsOf: flattened(child, level: level + 1))
+        }
+        return rows
+    }
+
+    private func itemRow(_ item: ItemRow) -> some View {
+        let entry = item.entry
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Button {
+                Task { await todo.toggle(entry) }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Image(systemName: entry.done ? "checkmark.circle.fill" : "circle")
+                        .font(item.level == 0 ? .body : .subheadline)
+                        .foregroundStyle(entry.done ? Color.accentColor : Color.secondary)
+                        .accessibilityHidden(true)
+                    Text(entry.text)
+                        .font(item.level == 0 ? .body : .subheadline)
+                        .strikethrough(entry.done)
+                        .foregroundStyle(entry.done ? .secondary : .primary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityValue(entry.done ? "已完成" : "未完成")
+
+            if !entry.children.isEmpty {
+                Button {
+                    toggleCollapsed(entry)
+                } label: {
+                    Image(systemName: collapsed.contains(entry.id) ? "chevron.right" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(collapsed.contains(entry.id) ? "展开子待办" : "收起子待办")
+            }
+        }
+        .padding(.leading, CGFloat(item.level) * 18)
+        .contextMenu {
+            Button("编辑", systemImage: "pencil") { beginEdit(entry) }
+            Button("添加子待办", systemImage: "plus") { beginAddChild(entry) }
             Button("删除", systemImage: "trash", role: .destructive) {
                 Task { await todo.delete(entry) }
             }
         }
     }
 
+    private func toggleCollapsed(_ entry: TodoDoc.Entry) {
+        if collapsed.contains(entry.id) {
+            collapsed.remove(entry.id)
+        } else {
+            collapsed.insert(entry.id)
+        }
+    }
+
+    private func beginEdit(_ entry: TodoDoc.Entry) {
+        editorText = entry.text
+        editor = .edit(entry)
+    }
+
+    private func beginAddChild(_ entry: TodoDoc.Entry) {
+        editorText = ""
+        editor = .addChild(entry)
+    }
+
     private var addBar: some View {
         HStack(spacing: 8) {
-            TextField("新增待办", text: $newText)
+            TextField("新增到临时待办", text: $newText)
                 .textFieldStyle(.roundedBorder)
                 .submitLabel(.done)
                 .onSubmit(add)

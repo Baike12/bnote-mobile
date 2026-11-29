@@ -2,59 +2,88 @@ import Foundation
 
 extension TodoDoc.Op: Codable {
     private enum CodingKeys: String, CodingKey {
-        case type, identity, done, text, toIndex, newText
+        case type, identity, done, text, toIndex, newText, parent, section
     }
 
     private enum Kind: String, Codable {
-        case toggle, add, move, edit, delete
+        case toggle, add, addChild, move, edit, delete
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let parent = try container.decodeIfPresent(String.self, forKey: .parent)
+        let section = try container.decodeIfPresent(TodoDoc.Section.self, forKey: .section)
         switch try container.decode(Kind.self, forKey: .type) {
         case .toggle:
             self = .toggle(
                 identity: try container.decode(String.self, forKey: .identity),
-                done: try container.decode(Bool.self, forKey: .done)
+                done: try container.decode(Bool.self, forKey: .done),
+                parent: parent,
+                section: section
             )
         case .add:
             self = .add(text: try container.decode(String.self, forKey: .text))
+        case .addChild:
+            self = .addChild(
+                parent: try container.decode(String.self, forKey: .parent),
+                text: try container.decode(String.self, forKey: .text),
+                section: section
+            )
         case .move:
             self = .move(
                 identity: try container.decode(String.self, forKey: .identity),
-                toIndex: try container.decode(Int.self, forKey: .toIndex)
+                toIndex: try container.decode(Int.self, forKey: .toIndex),
+                section: section
             )
         case .edit:
             self = .edit(
                 identity: try container.decode(String.self, forKey: .identity),
-                newText: try container.decode(String.self, forKey: .newText)
+                newText: try container.decode(String.self, forKey: .newText),
+                parent: parent,
+                section: section
             )
         case .delete:
-            self = .delete(identity: try container.decode(String.self, forKey: .identity))
+            self = .delete(
+                identity: try container.decode(String.self, forKey: .identity),
+                parent: parent,
+                section: section
+            )
         }
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .toggle(let identity, let done):
+        case .toggle(let identity, let done, let parent, let section):
             try container.encode(Kind.toggle, forKey: .type)
             try container.encode(identity, forKey: .identity)
             try container.encode(done, forKey: .done)
+            try container.encodeIfPresent(parent, forKey: .parent)
+            try container.encodeIfPresent(section, forKey: .section)
         case .add(let text):
             try container.encode(Kind.add, forKey: .type)
             try container.encode(text, forKey: .text)
-        case .move(let identity, let toIndex):
+        case .addChild(let parent, let text, let section):
+            try container.encode(Kind.addChild, forKey: .type)
+            try container.encode(parent, forKey: .parent)
+            try container.encode(text, forKey: .text)
+            try container.encodeIfPresent(section, forKey: .section)
+        case .move(let identity, let toIndex, let section):
             try container.encode(Kind.move, forKey: .type)
             try container.encode(identity, forKey: .identity)
             try container.encode(toIndex, forKey: .toIndex)
-        case .edit(let identity, let newText):
+            try container.encodeIfPresent(section, forKey: .section)
+        case .edit(let identity, let newText, let parent, let section):
             try container.encode(Kind.edit, forKey: .type)
             try container.encode(identity, forKey: .identity)
             try container.encode(newText, forKey: .newText)
-        case .delete(let identity):
+            try container.encodeIfPresent(parent, forKey: .parent)
+            try container.encodeIfPresent(section, forKey: .section)
+        case .delete(let identity, let parent, let section):
             try container.encode(Kind.delete, forKey: .type)
             try container.encode(identity, forKey: .identity)
+            try container.encodeIfPresent(parent, forKey: .parent)
+            try container.encodeIfPresent(section, forKey: .section)
         }
     }
 }
@@ -106,9 +135,14 @@ final class TodoStore: ObservableObject {
     private var lastSeq: Int?
     private var started = false
 
-    var entries: [TodoDoc.Entry] {
+    func entries(in section: TodoDoc.Section) -> [TodoDoc.Entry] {
         guard let content = days[day]?.content else { return [] }
-        return TodoDoc.entriesOf(content.components(separatedBy: "\n"))
+        return TodoDoc.entriesOf(content.components(separatedBy: "\n"), section: section)
+    }
+
+    /// Whether the day has no todo in any of the three lists.
+    var isEmpty: Bool {
+        TodoDoc.Section.allCases.allSatisfy { entries(in: $0).isEmpty }
     }
 
     var pendingCount: Int {
@@ -179,21 +213,41 @@ final class TodoStore: ObservableObject {
     }
 
     func toggle(_ entry: TodoDoc.Entry) async {
-        await perform(.toggle(identity: entry.identity, done: !entry.done))
+        await perform(.toggle(
+            identity: entry.identity,
+            done: !entry.done,
+            parent: entry.parentIdentity,
+            section: entry.section
+        ))
     }
 
     func edit(_ entry: TodoDoc.Entry, newText: String) async {
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != entry.identity else { return }
-        await perform(.edit(identity: entry.identity, newText: trimmed))
+        await perform(.edit(
+            identity: entry.identity,
+            newText: trimmed,
+            parent: entry.parentIdentity,
+            section: entry.section
+        ))
+    }
+
+    func addChild(to parent: TodoDoc.Entry, text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        await perform(.addChild(parent: parent.identity, text: trimmed, section: parent.section))
     }
 
     func delete(_ entry: TodoDoc.Entry) async {
-        await perform(.delete(identity: entry.identity))
+        await perform(.delete(
+            identity: entry.identity,
+            parent: entry.parentIdentity,
+            section: entry.section
+        ))
     }
 
     func move(_ entry: TodoDoc.Entry, toIndex: Int) async {
-        await perform(.move(identity: entry.identity, toIndex: toIndex))
+        await perform(.move(identity: entry.identity, toIndex: toIndex, section: entry.section))
     }
 
     func perform(_ op: TodoDoc.Op) async {
@@ -203,7 +257,7 @@ final class TodoStore: ObservableObject {
         guard var cache = days[date], let base = cache.content else { return }
         let next: String
         do {
-            next = try TodoDoc.apply(base, op: op, today: TodoDoc.todayStamp())
+            next = try TodoDoc.apply(base, op: op, day: date, today: TodoDoc.todayStamp())
         } catch {
             // The entry vanished (another device edited the same day): drop
             // the stale content and let the refresh show the truth.
@@ -393,7 +447,12 @@ final class TodoStore: ObservableObject {
                 var failures = 0
                 for op in current.pendingOps {
                     do {
-                        replayed = try TodoDoc.apply(replayed, op: op, today: TodoDoc.todayStamp())
+                        replayed = try TodoDoc.apply(
+                            replayed,
+                            op: op,
+                            day: date,
+                            today: TodoDoc.todayStamp()
+                        )
                     } catch {
                         failures += 1
                     }
