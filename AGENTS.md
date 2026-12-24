@@ -9,6 +9,9 @@ single base URL (`https://realbaike.tech/bnote` by default):
   stores ciphertext only.
 - **remote coding**: a WebSocket relay at `base + /relay/ws` forwards opaque E2E
   frames between the phone and the Mac, and the Mac drives its agent sessions.
+- **invest research**: the same remote channel drives the Mac's invest agent
+  over its local A-share database and research documents, gated by the Mac's
+  separate `allowInvest` remote switch (off by default).
 
 The relay is an internal package of b-todo; it never decrypts.
 
@@ -34,9 +37,23 @@ plus ephemeral X25519 (HKDF-SHA256, ChaCha20-Poly1305).
   require an app build.
 - **API keys never leave the Mac.** The remote RPC only exposes a redacted model
   catalog. `agent_get_config` must never be forwarded.
+- **Invest has its own authority.** The Mac's `allowInvest` switch is separate
+  from the project allowlist; while it is off every `invest.*` RPC returns
+  `INVEST_DISABLED` and touches neither the database nor disk. Scopes are only
+  canonical `stock:<code>` / `sector:<code>`.
+- **Computer Use grants are scoped.** `permission.reply {remember:true}` only
+  persists a per-app allow for `Computer`; system-input grants stay
+  session-scoped. Tool summaries must never echo `Computer` `type` text.
+- **Subagent events are filtered.** Child session events carry the child's
+  `sessionId`; a phone attached to the parent renders `subagent_start` /
+  `subagent_end` and the `Agent` tool output, never the child transcript.
 - **One writer per transcript.** Remote-origin sessions are recorded by the Rust
   backend; the desktop must not also write them. `origin_changed` is a one-way
-  handoff.
+  handoff. Compaction summaries in history are rendered as compact boundaries,
+  and silent meta-tools (`ToolSearch`) never become rows.
+- **One writer per user message.** An idle send shows an optimistic bubble keyed
+  by `clientId`; a send while busy relies on the backend queue (`input_queue`) and
+  the delivered `user_message`, never an immediate bubble inside the live answer.
 - **One turn per checkout.** Coding sessions lock by `workdir`; a second send
   returns `WORKDIR_BUSY`.
 - **Replay protection.** Every E2E direction has a monotonic `seq` and a 64-entry
@@ -81,6 +98,26 @@ swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift scripts/vector-check/mai
 swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift ios/BnoteMobile/Core/Transport/RelayWire.swift scripts/wire-check/main.swift -o /tmp/wire-check && /tmp/wire-check protocol/vectors
 swiftc ios/BnoteMobile/Core/Todo/TodoDoc.swift scripts/todo-doc-check/main.swift -o /tmp/todo-doc-check && /tmp/todo-doc-check
 swiftc ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift ios/BnoteMobile/Core/Todo/TodoCrypto.swift scripts/todo-crypto-check/main.swift -o /tmp/todo-crypto-check && /tmp/todo-crypto-check
+
+# shared remote logic (tool summaries, invest citations, history decoding)
+swiftc -swift-version 6 \
+  ios/BnoteMobile/Core/Crypto/ProtocolCrypto.swift \
+  ios/BnoteMobile/Core/Transport/RelayWire.swift \
+  ios/BnoteMobile/Core/Transport/SecureChannel.swift \
+  ios/BnoteMobile/Core/Transport/RelayClient.swift \
+  ios/BnoteMobile/Core/Remote/RemoteLink.swift \
+  ios/BnoteMobile/Core/Security/KeychainStore.swift \
+  ios/BnoteMobile/Core/Remote/ServerEndpoints.swift \
+  ios/BnoteMobile/Core/Remote/RemoteErrorCopy.swift \
+  ios/BnoteMobile/Core/Remote/RemoteToolLabel.swift \
+  ios/BnoteMobile/Core/Remote/RemoteCitations.swift \
+  ios/BnoteMobile/Core/Remote/RemoteSessionTypes.swift \
+  ios/BnoteMobile/Core/Remote/RemoteQuestions.swift \
+  ios/BnoteMobile/Core/Remote/RemoteSessionStore.swift \
+  ios/BnoteMobile/Core/Remote/RemoteHistory.swift \
+  ios/BnoteMobile/Core/Remote/CodeStore.swift \
+  ios/BnoteMobile/Core/Remote/InvestStore.swift \
+  scripts/remote-check/main.swift -o /tmp/remote-check && /tmp/remote-check
 ./scripts/gen-vectors.sh        # rewrite protocol/vectors (Swift + CryptoKit)
 ./scripts/sync-vectors.sh --check
 

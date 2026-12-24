@@ -2,9 +2,10 @@ import SwiftUI
 
 /// The app shell: Face ID covers everything until the user is authenticated.
 ///
-/// The three tabs are the information architecture from the plan (today's
-/// todo, the Mac's coding sessions, settings). Native `TabView` and
-/// `NavigationStack` only; the app does not draw its own navigation.
+/// The tabs are the information architecture: today's todo, the Mac's coding
+/// sessions, invest research over the Mac's local market data, and settings.
+/// Native `TabView` and `NavigationStack` only; the app does not draw its own
+/// navigation.
 struct RootView: View {
     @EnvironmentObject private var lock: AppLock
     @EnvironmentObject private var services: AppServices
@@ -64,7 +65,7 @@ private struct MainTabs: View {
     @State private var selection: TabId = .code
 
     private enum TabId: Hashable {
-        case todo, code, settings
+        case todo, code, invest, settings
     }
 
     var body: some View {
@@ -75,6 +76,9 @@ private struct MainTabs: View {
             Tab("代码", systemImage: "chevron.left.forwardslash.chevron.right", value: TabId.code) {
                 NavigationStack { CodeView() }
             }
+            Tab("投资", systemImage: "chart.line.uptrend.xyaxis", value: TabId.invest) {
+                NavigationStack { InvestView() }
+            }
             Tab("设置", systemImage: "gearshape", value: TabId.settings) {
                 NavigationStack { SettingsView() }
             }
@@ -82,5 +86,6 @@ private struct MainTabs: View {
         .environmentObject(services.todo)
         .environmentObject(services.remote)
         .environmentObject(services.code)
+        .environmentObject(services.invest)
     }
 }

@@ -12,17 +12,24 @@ actor RelayClient {
         case notConnected
         case badFrame(String)
         case handshake(String)
-        case relay(String)
+        case relay(String, String?)
         case timeout(String)
         case closed(String)
         case crypto(String)
+
+        /// The wire code of an `err` frame, or the relay error code.
+        var relayCode: String? {
+            if case .relay(let code, _) = self { return code }
+            return nil
+        }
 
         var errorDescription: String? {
             switch self {
             case .notConnected: return "尚未连接 Mac"
             case .badFrame(let detail): return "协议帧错误：\(detail)"
             case .handshake(let code): return Self.handshakeText(code)
-            case .relay(let code): return "中继错误：\(code)"
+            case .relay(let code, let message):
+                return RemoteErrorCopy.text(code: code, message: message)
             case .timeout(let what): return "超时：\(what)"
             case .closed(let reason): return "连接已断开：\(reason)"
             case .crypto(let detail): return "端到端加密失败：\(detail)"
@@ -277,7 +284,7 @@ actor RelayClient {
                 continuation.yield(presence)
             }
         case "error":
-            throw RelayError.relay(frame.code ?? frame.message ?? "INTERNAL")
+            throw RelayError.relay(frame.code ?? "INTERNAL", frame.message)
         case "data":
             guard let payload = frame.payload, let bytes = Data(base64Encoded: payload) else {
                 throw RelayError.badFrame("payload is not base64")
@@ -337,7 +344,10 @@ actor RelayClient {
             pending[id] = nil
             if let error = value["error"] {
                 entry.continuation.resume(
-                    throwing: RelayError.relay(error["code"]?.stringValue ?? "INTERNAL")
+                    throwing: RelayError.relay(
+                        error["code"]?.stringValue ?? "INTERNAL",
+                        error["message"]?.stringValue
+                    )
                 )
             } else {
                 entry.continuation.resume(returning: value["result"] ?? .null)

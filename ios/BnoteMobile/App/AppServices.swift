@@ -1,15 +1,17 @@
 import Foundation
 import UIKit
 
-/// Builds the three stores once and starts the network side after Face ID.
+/// Builds the stores once and starts the network side after Face ID.
 ///
-/// `CodeStore` is bound to `RemoteLink` before any connection exists, so the
-/// very first event of a reconnection cannot land before an observer is there.
+/// The remote session stores are bound to `RemoteLink` before any connection
+/// exists, so the very first event of a reconnection cannot land before an
+/// observer is there.
 @MainActor
 final class AppServices: ObservableObject {
     let todo: TodoStore
     let remote: RemoteLink
     let code: CodeStore
+    let invest: InvestStore
     private var started = false
 
     init() {
@@ -17,6 +19,7 @@ final class AppServices: ObservableObject {
         self.todo = TodoStore(deviceName: name)
         self.remote = RemoteLink(deviceName: name)
         self.code = CodeStore()
+        self.invest = InvestStore()
     }
 
     func start() async {
@@ -26,6 +29,7 @@ final class AppServices: ObservableObject {
         // can only run here, after Face ID unlocked the device.
         LegacyMigration.runIfNeeded()
         code.bind(remote)
+        invest.bind(remote)
         remote.start()
         await todo.start()
     }
