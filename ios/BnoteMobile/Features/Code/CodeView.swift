@@ -25,7 +25,7 @@ struct CodeView: View {
                 }
             }
         }
-        .navigationTitle(code.liveId == nil ? "代码会话" : (code.title.isEmpty ? "代码会话" : code.title))
+        .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbar }
         .sheet(isPresented: $showDiff) {
@@ -36,6 +36,7 @@ struct CodeView: View {
             code.bind(remote)
             if remote.status.isLive {
                 if code.liveId != nil {
+                    await code.bootstrap()
                     await code.resumeAfterReconnect()
                 } else {
                     await code.bootstrap()
@@ -49,6 +50,7 @@ struct CodeView: View {
             guard status.isLive else { return }
             Task {
                 if code.liveId != nil {
+                    await code.bootstrap()
                     await code.resumeAfterReconnect()
                     return
                 }
@@ -58,6 +60,17 @@ struct CodeView: View {
                 }
             }
         }
+    }
+
+    /// The header names the checkout (e.g. "cc") while a session is open,
+    /// never the 32-hex transcript id the Mac falls back to for new sessions.
+    private var navigationTitle: String {
+        guard code.liveId != nil else { return "代码会话" }
+        return RemoteSessionTitle.header(
+            projectName: code.currentProjectName,
+            title: code.title,
+            transcriptId: code.transcriptId
+        )
     }
 
     // MARK: - Session chooser
@@ -98,7 +111,10 @@ struct CodeView: View {
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(session.title)
+                                    Text(RemoteSessionTitle.display(
+                                        title: session.title,
+                                        transcriptId: session.transcriptId
+                                    ))
                                     Text(session.origin == "remote" ? "手机发起" : "桌面会话")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -176,6 +192,39 @@ struct CodeView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         if code.liveId != nil {
+            ToolbarItem(placement: .principal) {
+                Menu {
+                    if !code.projects.isEmpty {
+                        Section("切换项目") {
+                            ForEach(code.projects) { project in
+                                Button {
+                                    Task { await code.switchProject(project) }
+                                } label: {
+                                    if project.id == activeProjectId {
+                                        Label(project.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(project.name)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Section("会话") {
+                        Button("会话列表", systemImage: "list.bullet") {
+                            code.goBackToList()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(navigationTitle)
+                            .font(.headline)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityLabel("切换项目，当前 \(navigationTitle)")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     RemoteModelModeMenu(store: code)
@@ -199,5 +248,9 @@ struct CodeView: View {
                 }
             }
         }
+    }
+
+    private var activeProjectId: String? {
+        code.currentProjectId ?? code.selectedProject?.id
     }
 }

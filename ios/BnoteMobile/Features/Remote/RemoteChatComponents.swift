@@ -66,17 +66,97 @@ struct RemoteStatusBar: View {
     }
 }
 
+/// One lazily laid-out row of the transcript. Assistant messages are split
+/// into one item per Markdown block so a long answer never becomes a single
+/// giant view that SwiftUI has to measure and composite in full.
+enum RemoteTranscriptItem: Identifiable, Equatable {
+    case row(id: String, row: RemoteChatRow, rendered: RenderedCitationText?)
+    case assistantBlock(
+        id: String,
+        block: MarkdownBlock,
+        isLast: Bool,
+        sources: [CitationSource]
+    )
+
+    var id: String {
+        switch self {
+        case .row(let id, _, _): return id
+        case .assistantBlock(let id, _, _, _): return id
+        }
+    }
+}
+
+@MainActor
+enum RemoteTranscriptLayout {
+    static func items(
+        rows: [RemoteChatRow],
+        rendered: [String: RenderedCitationText]
+    ) -> [RemoteTranscriptItem] {
+        var items: [RemoteTranscriptItem] = []
+        items.reserveCapacity(rows.count)
+        for row in rows {
+            guard row.kind == .assistant else {
+                items.append(.row(id: row.id, row: row, rendered: rendered[row.id]))
+                continue
+            }
+            let text = rendered[row.id]?.text ?? row.text
+            let blocks = MarkdownDocumentCache.shared.blocks(for: row.id, text: text)
+            let sources = rendered[row.id]?.sources ?? []
+            for (index, block) in blocks.enumerated() {
+                let isLast = index == blocks.count - 1
+                items.append(.assistantBlock(
+                    id: "\(row.id)#\(index)",
+                    block: block,
+                    isLast: isLast,
+                    sources: isLast ? sources : []
+                ))
+            }
+        }
+        return items
+    }
+}
+
+private struct RemoteTranscriptItemView: View, Equatable {
+    let item: RemoteTranscriptItem
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item
+    }
+
+    var body: some View {
+        switch item {
+        case .row(_, let row, let rendered):
+            RemoteRowView(row: row, rendered: rendered)
+                .padding(.bottom, 10)
+        case .assistantBlock(_, let block, let isLast, let sources):
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownBlockView(block: block, compact: false)
+                if !sources.isEmpty {
+                    CitationSourcesView(sources: sources)
+                }
+            }
+            .padding(.bottom, isLast ? 10 : 8)
+        }
+    }
+}
+
 struct RemoteTranscriptView: View {
     let rows: [RemoteChatRow]
     let emptyText: String
+    @State private var pinnedToBottom = true
+    @State private var distanceFromBottom: CGFloat = 0
+    @State private var userScrolling = false
 
     var body: some View {
         let rendered = RemoteCitations.renderedRows(rows)
+        let items = RemoteTranscriptLayout.items(rows: rows, rendered: rendered)
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(rows) { row in
-                        RemoteRowView(row: row, rendered: rendered[row.id]).id(row.id)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(items) { item in
+                        RemoteTranscriptItemView(item: item)
+                            .equatable()
+                            .id(item.id)
                     }
                     if rows.isEmpty {
                         Text(emptyText)
@@ -85,19 +165,40 @@ struct RemoteTranscriptView: View {
                             .padding(.top, 24)
                     }
                 }
-                .padding()
+                .padding(.horizontal)
+                .padding(.vertical, 10)
             }
-            .onChange(of: rows.count) { _, _ in
-                if let last = rows.last {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                let visibleBottom = geometry.contentOffset.y
+                    + geometry.containerSize.height
+                    - geometry.contentInsets.bottom
+                return geometry.contentSize.height - visibleBottom
+            } action: { _, distance in
+                distanceFromBottom = distance
+                // Content growth also changes the geometry; only user
+                // scrolling may unpin the transcript.
+                if userScrolling {
+                    pinnedToBottom = distance < 80
                 }
+            }
+            .onScrollPhaseChange { _, phase in
+                switch phase {
+                case .tracking, .interacting, .decelerating:
+                    userScrolling = true
+                case .idle:
+                    userScrolling = false
+                    pinnedToBottom = distanceFromBottom < 80
+                case .animating:
+                    break
+                @unknown default:
+                    userScrolling = false
+                }
+            }
+            .onChange(of: items.count) { _, _ in
+                scrollToBottom(proxy, items: items)
             }
             .onChange(of: rows.last?.text) { _, _ in
-                if let last = rows.last {
-                    proxy.scrollTo(last.id, anchor: .bottom)
-                }
+                scrollToBottom(proxy, items: items)
             }
             .onTapGesture {
                 UIApplication.shared.sendAction(
@@ -106,6 +207,38 @@ struct RemoteTranscriptView: View {
                 )
             }
         }
+    }
+
+    /// Auto-follow only while the reader is already at the bottom; scrolling
+    /// up during a running answer no longer fights the reader.
+    private func scrollToBottom(_ proxy: ScrollViewProxy, items: [RemoteTranscriptItem]) {
+        guard pinnedToBottom, !userScrolling, let last = items.last else { return }
+        proxy.scrollTo(last.id, anchor: .bottom)
+    }
+}
+
+/// Follow-up sources attached to the final block of an assistant message.
+private struct CitationSourcesView: View {
+    let sources: [CitationSource]
+
+    var body: some View {
+        DisclosureGroup("来源（\(sources.count)）") {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(sources) { source in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("[\(source.n)]")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Text(source.descriptor)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+        }
+        .font(.caption)
     }
 }
 
@@ -142,9 +275,7 @@ struct RemoteRowView: View {
             }
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
-                Text(rendered?.text ?? row.text)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MarkdownView(text: rendered?.text ?? row.text)
                 if let sources = rendered?.sources, !sources.isEmpty {
                     DisclosureGroup("来源（\(sources.count)）") {
                         VStack(alignment: .leading, spacing: 4) {
@@ -190,10 +321,7 @@ struct RemoteRowView: View {
                     .foregroundStyle(.secondary)
             } else {
                 DisclosureGroup {
-                    Text(row.text)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    MarkdownView(text: row.text, style: .footnote, cacheKey: row.id)
                 } label: {
                     Label("上下文已压缩", systemImage: "arrow.down.right.and.arrow.up.left")
                         .font(.footnote)

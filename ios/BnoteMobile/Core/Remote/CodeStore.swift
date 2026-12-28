@@ -36,6 +36,8 @@ final class CodeStore: RemoteSessionStore {
 
     @Published private(set) var projects: [Project] = []
     @Published private(set) var selectedProject: Project?
+    /// Project of the currently open session, for the chat header.
+    @Published private(set) var currentProjectId: String?
     @Published private(set) var sessions: [SessionSummary] = []
     @Published private(set) var diffFiles: [DiffFile] = []
     @Published private(set) var checkpointId: String?
@@ -68,6 +70,23 @@ final class CodeStore: RemoteSessionStore {
     func select(project: Project) async {
         selectedProject = project
         await loadSessions(projectId: project.id)
+    }
+
+    /// Switches the checkout and returns to that project's session list.
+    func switchProject(_ project: Project) async {
+        selectedProject = project
+        currentProjectId = nil
+        goBackToList()
+    }
+
+    /// The name of the project the open session belongs to.
+    var currentProjectName: String? {
+        if let id = currentProjectId,
+           let project = projects.first(where: { $0.id == id })
+        {
+            return project.name
+        }
+        return selectedProject?.name
     }
 
     func loadSessions(projectId: String) async {
@@ -106,6 +125,7 @@ final class CodeStore: RemoteSessionStore {
             await attach(projectId: latest.projectId, transcriptId: latest.transcriptId)
             return
         }
+        currentProjectId = project.id
         await startRemoteSession(
             method: "sessions.start",
             params: [
@@ -117,6 +137,10 @@ final class CodeStore: RemoteSessionStore {
     }
 
     func attach(projectId: String, transcriptId: String) async {
+        currentProjectId = projectId
+        if let project = projects.first(where: { $0.id == projectId }) {
+            selectedProject = project
+        }
         await attachRemoteSession(
             method: "sessions.attach",
             params: [
@@ -181,6 +205,7 @@ final class CodeStore: RemoteSessionStore {
     // MARK: - Hooks
 
     override func sessionDidClear() {
+        currentProjectId = nil
         diffFiles = []
         checkpointId = nil
         canRollback = false
