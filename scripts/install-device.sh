@@ -38,10 +38,13 @@ if [[ -z "$device" ]]; then
 fi
 
 cd "$root/ios"
+# Release by default: the device build runs optimized Swift, which matters
+# for the per-frame Markdown/streaming path. Override with CONFIGURATION=Debug.
+configuration="${CONFIGURATION:-Release}"
 xcodebuild \
   -project BnoteMobile.xcodeproj \
   -scheme BnoteMobile \
-  -configuration Debug \
+  -configuration "$configuration" \
   -destination 'generic/platform=iOS' \
   -derivedDataPath build \
   -allowProvisioningUpdates \
@@ -49,7 +52,7 @@ xcodebuild \
   CODE_SIGN_STYLE=Automatic \
   build
 
-app="$root/ios/build/Build/Products/Debug-iphoneos/bnote.app"
+app="$root/ios/build/Build/Products/${configuration}-iphoneos/bnote.app"
 if [[ ! -d "$app" ]]; then
   echo "build finished but $app is missing" >&2
   exit 1

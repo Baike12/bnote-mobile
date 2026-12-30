@@ -16,17 +16,23 @@ targets:
     platform: iOS
     sources:
       - path: BnoteMobile
+    info:
+      path: BnoteMobile/Info.plist
+      properties:
+        CFBundleDisplayName: bnote
+        NSFaceIDUsageDescription: 解锁 bnote 需要 Face ID
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # Lets the display-link token pacer run at the ProMotion rate (120 Hz)
+        # on capable iPhones instead of the default 60 Hz cap.
+        CADisableMinimumFrameDurationOnPhone: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile
         PRODUCT_NAME: bnote
         PRODUCT_MODULE_NAME: BnoteMobile
-        GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1"
-        INFOPLIST_KEY_CFBundleDisplayName: bnote
-        INFOPLIST_KEY_NSFaceIDUsageDescription: 解锁 bnote 需要 Face ID
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         ENABLE_USER_SCRIPT_SANDBOXING: NO
   BnoteMobileTests:
     type: bundle.unit-test
