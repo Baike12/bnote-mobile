@@ -114,6 +114,7 @@ swiftc -swift-version 6 \
   ios/BnoteMobile/Core/Remote/RemoteSessionTypes.swift \
   ios/BnoteMobile/Core/Remote/RemoteQuestions.swift \
   ios/BnoteMobile/Core/Remote/RemoteSessionStore.swift \
+  ios/BnoteMobile/Core/Remote/StreamPacer.swift \
   ios/BnoteMobile/Core/Remote/RemoteHistory.swift \
   ios/BnoteMobile/Core/Remote/CodeStore.swift \
   ios/BnoteMobile/Core/Remote/InvestStore.swift \

@@ -14,6 +14,7 @@
 //     ios/BnoteMobile/Core/Remote/RemoteCitations.swift \
 //     ios/BnoteMobile/Core/Remote/RemoteSessionTypes.swift \
 //     ios/BnoteMobile/Core/Remote/RemoteSessionStore.swift \
+//     ios/BnoteMobile/Core/Remote/StreamPacer.swift \
 //     ios/BnoteMobile/Core/Remote/CodeStore.swift \
 //     ios/BnoteMobile/Core/Remote/InvestStore.swift \
 //     scripts/remote-check/main.swift -o /tmp/remote-check
@@ -500,6 +501,53 @@ do {
     expect(rendered["a2"]?.sources == [
         CitationSource(id: "e1", n: 1, descriptor: "invest_quote · 贵州茅台(600519)"),
     ], "post-compact turn cites its own numbering")
+}
+
+// Stream pacing: queued deltas reveal over frames; a structural event waits
+// behind the text; immediate events bypass; reset drops what was not shown.
+do {
+    final class ManualClock: FrameClock {
+        var time: Double = 0
+        var pending: (@MainActor (Double) -> Void)?
+        func schedule(_ frame: @escaping @MainActor (Double) -> Void) { pending = frame }
+        func cancel() { pending = nil }
+        func now() -> Double { time }
+        func fire() {
+            time += 16
+            let frame = pending
+            pending = nil
+            frame?(time)
+        }
+    }
+    let clock = ManualClock()
+    var shown = ""
+    var events: [String] = []
+    let pacer = StreamPacer(
+        clock: clock,
+        dispatchDelta: { _, chunk in shown += chunk },
+        dispatchEvent: { event in events.append(event["t"]?.stringValue ?? "") }
+    )
+    pacer.acceptDelta(.text, "hello world")
+    pacer.acceptEvent(.object(["t": .string("barrier")]), immediate: false)
+    pacer.acceptEvent(.object(["t": .string("now")]), immediate: true)
+    expect(shown.isEmpty, "delta waits for the display frame")
+    expect(events == ["now"], "immediate event bypasses the queue")
+    clock.fire()
+    expect(!shown.isEmpty && shown.count < "hello world".count, "first frame reveals a prefix")
+    expect(events == ["now"], "barrier waits behind the queued text")
+    var frames = 1
+    while events.count < 2 && frames < 20 {
+        clock.fire()
+        frames += 1
+    }
+    expect(shown == "hello world", "all text revealed")
+    expect(events == ["now", "barrier"], "barrier dispatched after the text")
+    expect(frames < 20, "burst drains over a handful of frames")
+
+    pacer.acceptDelta(.text, "dropped")
+    pacer.reset()
+    clock.fire()
+    expect(shown == "hello world", "reset drops unrevealed text")
 }
 
 print("remote-check: ok")

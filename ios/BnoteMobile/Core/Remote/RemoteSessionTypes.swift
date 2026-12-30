@@ -1,5 +1,42 @@
 import Foundation
 
+/// Session titles on the wire: an entry with no user message yet falls back
+/// to the 32-hex transcript id (`title_of` in the Mac RPC). The phone never
+/// shows that opaque id as a title.
+enum RemoteSessionTitle {
+    static func isOpaqueIdentifier(_ text: String) -> Bool {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.count == 32 else { return false }
+        return value.allSatisfy { character in
+            ("0"..."9").contains(character) || ("a"..."f").contains(character)
+        }
+    }
+
+    /// A display title for chooser rows: falls back to "新会话" for empty or
+    /// opaque-id titles.
+    static func display(title: String, transcriptId: String? = nil) -> String {
+        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty || isOpaqueIdentifier(value) || value == transcriptId {
+            return "新会话"
+        }
+        return value
+    }
+
+    /// The chat header: the project name when known, otherwise a meaningful
+    /// session title, never the transcript hash.
+    static func header(projectName: String?, title: String, transcriptId: String? = nil) -> String {
+        if let projectName {
+            let name = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty || isOpaqueIdentifier(value) || value == transcriptId {
+            return "代码会话"
+        }
+        return value
+    }
+}
+
 /// Shared transcript row model for the Mac-backed session stores.
 struct RemoteChatRow: Identifiable, Equatable {
     enum Kind: Equatable {

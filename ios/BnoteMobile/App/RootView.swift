@@ -21,6 +21,12 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             lock.sceneChanged(phase)
+            // The reveal clock pauses off-screen; publish the queued tail now
+            // so the model is complete the moment the app is backgrounded.
+            if phase != .active {
+                services.code.flushStream()
+                services.invest.flushStream()
+            }
         }
         .task {
             await lock.unlockIfNeeded()
@@ -70,13 +76,13 @@ private struct MainTabs: View {
 
     var body: some View {
         TabView(selection: $selection) {
-            Tab("待办", systemImage: "checklist", value: TabId.todo) {
+            Tab("待办", systemImage: "checkmark.circle", value: TabId.todo) {
                 NavigationStack { TodoView() }
             }
-            Tab("代码", systemImage: "chevron.left.forwardslash.chevron.right", value: TabId.code) {
+            Tab("代码", systemImage: "terminal", value: TabId.code) {
                 NavigationStack { CodeView() }
             }
-            Tab("投资", systemImage: "chart.line.uptrend.xyaxis", value: TabId.invest) {
+            Tab("投资", systemImage: "chart.line.uptrend.xyaxis.circle", value: TabId.invest) {
                 NavigationStack { InvestView() }
             }
             Tab("设置", systemImage: "gearshape", value: TabId.settings) {
@@ -85,7 +91,7 @@ private struct MainTabs: View {
         }
         .environmentObject(services.todo)
         .environmentObject(services.remote)
-        .environmentObject(services.code)
-        .environmentObject(services.invest)
+        .environment(services.code)
+        .environment(services.invest)
     }
 }

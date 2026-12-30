@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// The phone-side model of the Mac's invest research: local instruments and
 /// sectors (read-only over the Mac's market database), per-scope session
@@ -8,6 +9,7 @@ import Foundation
 /// refuses with `INVEST_DISABLED` while it is off and the UI shows how to
 /// enable it there.
 @MainActor
+@Observable
 final class InvestStore: RemoteSessionStore {
     typealias ChatRow = RemoteChatRow
     typealias PendingPermission = RemotePendingPermission
@@ -117,16 +119,16 @@ final class InvestStore: RemoteSessionStore {
         }
     }
 
-    @Published private(set) var stocks: [Stock] = []
-    @Published private(set) var sectors: [Sector] = []
-    @Published private(set) var sessions: [SessionSummary] = []
-    @Published var browse: Browse = .watch
-    @Published var query: String = ""
-    @Published private(set) var selectedScope: String?
-    @Published private(set) var selectedName: String = ""
-    @Published private(set) var selectedCode: String = ""
-    @Published private(set) var investDisabled = false
-    @Published private(set) var loaded = false
+    private(set) var stocks: [Stock] = []
+    private(set) var sectors: [Sector] = []
+    private(set) var sessions: [SessionSummary] = []
+    var browse: Browse = .watch
+    var query: String = ""
+    private(set) var selectedScope: String?
+    private(set) var selectedName: String = ""
+    private(set) var selectedCode: String = ""
+    private(set) var investDisabled = false
+    private(set) var loaded = false
 
     private var stocksRequest = 0
     private var sectorsRequest = 0

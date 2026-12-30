@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 
 /// Shared phone-side model of a Mac session kind (coding or invest).
 ///
@@ -7,30 +7,35 @@ import Foundation
 /// history, a resume snapshot, or a sequenced `agent.event`. Subclasses add
 /// their own catalog and RPC entry points; this base owns the transcript,
 /// turn streaming, approvals, questions, models, and reconnect resume.
+///
+/// Observed through the Observation framework: a view tracks only the
+/// properties its own body reads, so the streamed `rows` invalidate the
+/// transcript view alone instead of the whole screen on every frame.
 @MainActor
-open class RemoteSessionStore: ObservableObject {
-    @Published private(set) var liveId: String?
-    @Published private(set) var transcriptId: String?
-    @Published private(set) var title: String = ""
+@Observable
+open class RemoteSessionStore {
+    private(set) var liveId: String?
+    private(set) var transcriptId: String?
+    private(set) var title: String = ""
     /// Invest scope reported by the Mac session (`stock:<code>` / `sector:<code>`).
-    @Published private(set) var scope: String?
-    @Published private(set) var rows: [RemoteChatRow] = []
-    @Published private(set) var running = false
-    @Published private(set) var pendingPermission: RemotePendingPermission?
-    @Published private(set) var pendingQuestion: RemotePendingQuestion?
-    @Published private(set) var models: [RemoteModelEntry] = []
-    @Published private(set) var modelLabel: String?
-    @Published private(set) var modelSelection: RemoteModelSelection?
-    @Published private(set) var usage: RemoteUsage?
-    @Published private(set) var contextWindow: Int = 0
-    @Published private(set) var compacting = false
-    @Published private(set) var queuedInputs: [RemoteQueuedInput] = []
-    @Published private(set) var permissionMode: String = "auto"
-    @Published private(set) var lastError: String?
-    @Published private(set) var lastErrorCode: String?
-    @Published private(set) var loading = false
+    private(set) var scope: String?
+    private(set) var rows: [RemoteChatRow] = []
+    private(set) var running = false
+    private(set) var pendingPermission: RemotePendingPermission?
+    private(set) var pendingQuestion: RemotePendingQuestion?
+    private(set) var models: [RemoteModelEntry] = []
+    private(set) var modelLabel: String?
+    private(set) var modelSelection: RemoteModelSelection?
+    private(set) var usage: RemoteUsage?
+    private(set) var contextWindow: Int = 0
+    private(set) var compacting = false
+    private(set) var queuedInputs: [RemoteQueuedInput] = []
+    private(set) var permissionMode: String = "auto"
+    private(set) var lastError: String?
+    private(set) var lastErrorCode: String?
+    private(set) var loading = false
 
-    @Published var draft: String = ""
+    var draft: String = ""
 
     private weak var remote: RemoteLink?
     private var eventTask: Task<Void, Never>?
@@ -41,6 +46,21 @@ open class RemoteSessionStore: ObservableObject {
     /// Subagent runs keyed by agentId; the parent channel receives their
     /// start/end while child event streams carry the child's own session id.
     private var subagents: [String: (label: String, toolUseId: String)] = [:]
+    private var pacer: StreamPacer?
+
+    /// Events that must not wait behind streamed text: approval and question
+    /// cards are things the user has to answer, and `subagent_start` creates
+    /// the child session's row. `error` also bypasses, but flushes the text
+    /// in front of it first because it closes the turn.
+    private static let immediateEvents: Set<String> = [
+        "error",
+        "permission_request",
+        "question",
+        "permission_resolved",
+        "question_resolved",
+        "origin_changed",
+        "subagent_start",
+    ]
 
     // MARK: - Subclass hooks
 
@@ -148,6 +168,38 @@ open class RemoteSessionStore: ObservableObject {
         currentTurnRow = nil
         streamedText = ""
         subagents.removeAll()
+        pacer?.reset()
+    }
+
+    /// Reveals queued stream text immediately (app hidden, view leaving).
+    func flushStream() {
+        pacer?.flush()
+    }
+
+    /// The display-clock pacer that turns network bursts into per-frame text
+    /// reveals (the same pacing the desktop panel applies).
+    private func streamPacer() -> StreamPacer {
+        if let pacer { return pacer }
+        #if os(iOS)
+        let clock: FrameClock? = DisplayLinkClock()
+        #else
+        let clock: FrameClock? = nil
+        #endif
+        let pacer = StreamPacer(
+            clock: clock,
+            dispatchDelta: { [weak self] channel, chunk in
+                guard let self else { return }
+                switch channel {
+                case .text: self.appendAssistant(chunk)
+                case .thinking: self.appendThinking(chunk)
+                }
+            },
+            dispatchEvent: { [weak self] data in
+                self?.performAgentEvent(data)
+            }
+        )
+        self.pacer = pacer
+        return pacer
     }
 
     private func presentSession(
@@ -568,6 +620,29 @@ open class RemoteSessionStore: ObservableObject {
         guard eventSeq > lastEventSeq else { return }
         lastEventSeq = eventSeq
         guard let event = data["event"] else { return }
+        let type = event["type"]?.stringValue ?? ""
+        let pacer = streamPacer()
+        switch type {
+        case "text_delta":
+            pacer.acceptDelta(.text, event["text"]?.stringValue ?? "")
+        case "thinking_delta":
+            pacer.acceptDelta(.thinking, event["text"]?.stringValue ?? "")
+        default:
+            if Self.immediateEvents.contains(type) {
+                pacer.acceptEvent(data, immediate: true, flushFirst: type == "error")
+            } else {
+                pacer.acceptEvent(data, immediate: false)
+            }
+        }
+    }
+
+    /// Applies one non-delta agent event. Deltas reach the transcript through
+    /// the pacer's `dispatchDelta`; every other event arrives here in order
+    /// behind the text that preceded it.
+    private func performAgentEvent(_ data: JSONValue) {
+        guard let eventSeq = data["eventSeq"]?.intValue,
+              let event = data["event"]
+        else { return }
         let type = event["type"]?.stringValue ?? ""
 
         switch type {

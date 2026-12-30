@@ -66,17 +66,261 @@ struct RemoteStatusBar: View {
     }
 }
 
-struct RemoteTranscriptView: View {
-    let rows: [RemoteChatRow]
-    let emptyText: String
+/// One lazily laid-out row of the transcript. Assistant messages are split
+/// into one item per Markdown block so a long answer never becomes a single
+/// giant view that SwiftUI has to measure and composite in full.
+enum RemoteTranscriptItem: Identifiable {
+    case row(id: String, revision: Int, row: RemoteChatRow, rendered: RenderedCitationText?)
+    case assistantBlock(
+        id: String,
+        block: MarkdownBlock,
+        isLast: Bool,
+        sources: [CitationSource],
+        isStreaming: Bool
+    )
+
+    var id: String {
+        switch self {
+        case .row(let id, _, _, _): return id
+        case .assistantBlock(let id, _, _, _, _): return id
+        }
+    }
+}
+
+extension RemoteTranscriptItem: Equatable {
+    /// Row items compare by id and revision: the renderer hands back the same
+    /// revision for unchanged rows, so a tool call with a large JSON input is
+    /// never deep-compared on every streamed frame. Assistant blocks compare
+    /// by value; the incremental parser keeps the storage of settled blocks,
+    /// so their string equality is a pointer check and only the streaming
+    /// tail block differs.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.row(let lid, let lrev, _, _), .row(let rid, let rrev, _, _)):
+            return lid == rid && lrev == rrev
+        case (
+            .assistantBlock(let lid, let lblock, let llast, let lsources, let lstreaming),
+            .assistantBlock(let rid, let rblock, let rlast, let rsources, let rstreaming)
+        ):
+            return lid == rid
+                && lblock == rblock
+                && llast == rlast
+                && lsources == rsources
+                && lstreaming == rstreaming
+        default:
+            return false
+        }
+    }
+}
+
+/// Builds the flattened transcript items incrementally. Rows whose content
+/// did not change keep their item values (and their parsed Markdown and
+/// citation text), so a streamed token only rebuilds the one row whose text
+/// grew, and within it only the last top-level Markdown block.
+@MainActor
+final class RemoteTranscriptRenderer {
+    private struct RowEntry {
+        let row: RemoteChatRow
+        let rendered: RenderedCitationText?
+        let streaming: Bool
+        let revision: Int
+        let items: [RemoteTranscriptItem]
+    }
+
+    private struct CitationEntry {
+        let text: String
+        let sources: [CitationSource]
+        let rendered: RenderedCitationText
+    }
+
+    private var rowEntries: [RowEntry] = []
+    private var toolOutputs: [String] = []
+    private var evidence: [String: String] = [:]
+    private var citations: [String: CitationEntry] = [:]
+    private var nextRevision = 0
+
+    func items(
+        rows input: [RemoteChatRow],
+        streamingRowId: String?
+    ) -> [RemoteTranscriptItem] {
+        let rendered = renderedCitations(for: input)
+        var result: [RemoteTranscriptItem] = []
+        result.reserveCapacity(input.count + 8)
+        var nextEntries: [RowEntry] = []
+        nextEntries.reserveCapacity(input.count)
+        for (index, row) in input.enumerated() {
+            let value = rendered[row.id]
+            let streaming = row.kind == .assistant && row.id == streamingRowId
+            if index < rowEntries.count {
+                let cached = rowEntries[index]
+                if sameContent(cached.row, row),
+                   cached.rendered == value,
+                   cached.streaming == streaming
+                {
+                    nextEntries.append(cached)
+                    result.append(contentsOf: cached.items)
+                    continue
+                }
+            }
+            nextRevision += 1
+            let revision = nextRevision
+            let built = makeItems(row: row, rendered: value, streaming: streaming, revision: revision)
+            nextEntries.append(RowEntry(
+                row: row,
+                rendered: value,
+                streaming: streaming,
+                revision: revision,
+                items: built
+            ))
+            result.append(contentsOf: built)
+        }
+        rowEntries = nextEntries
+        return result
+    }
+
+    /// Tool inputs and names are fixed for a row id; comparing the mutable
+    /// fields avoids deep-comparing a large JSON input on every frame.
+    private func sameContent(_ cached: RemoteChatRow, _ row: RemoteChatRow) -> Bool {
+        cached.id == row.id
+            && cached.kind == row.kind
+            && cached.text == row.text
+            && cached.toolDone == row.toolDone
+            && cached.toolFailed == row.toolFailed
+            && cached.toolDiffStats == row.toolDiffStats
+    }
+
+    private func makeItems(
+        row: RemoteChatRow,
+        rendered: RenderedCitationText?,
+        streaming: Bool,
+        revision: Int
+    ) -> [RemoteTranscriptItem] {
+        guard row.kind == .assistant else {
+            return [.row(id: row.id, revision: revision, row: row, rendered: rendered)]
+        }
+        let text = rendered?.text ?? row.text
+        let blocks = MarkdownDocumentCache.shared.blocks(for: row.id, text: text)
+        let sources = rendered?.sources ?? []
+        var items: [RemoteTranscriptItem] = []
+        items.reserveCapacity(blocks.count)
+        for (index, block) in blocks.enumerated() {
+            let isLast = index == blocks.count - 1
+            items.append(.assistantBlock(
+                id: "\(row.id)#\(index)",
+                block: block,
+                isLast: isLast,
+                sources: isLast ? sources : [],
+                isStreaming: streaming && isLast
+            ))
+        }
+        return items
+    }
+
+    /// Mirrors `RemoteCitations.renderedRows`, but caches the evidence table
+    /// per tool output and each row's numbered text per (row text, sources),
+    /// so a streamed frame only renumbers the growing row.
+    private func renderedCitations(for input: [RemoteChatRow]) -> [String: RenderedCitationText] {
+        let outputs = input.filter { $0.kind == .tool }.map(\.text)
+        if outputs != toolOutputs {
+            toolOutputs = outputs
+            evidence = RemoteCitations.evidenceRecords(outputs: outputs)
+            citations.removeAll()
+        }
+        guard !evidence.isEmpty else { return [:] }
+        var result: [String: RenderedCitationText] = [:]
+        var liveIds = Set<String>()
+        var turn: [Int] = []
+        func flushTurn() {
+            guard !turn.isEmpty else { return }
+            let turnText = turn.map { input[$0].text }.joined(separator: "\n")
+            let sources = RemoteCitations.citeSources(text: turnText, records: evidence)
+            for index in turn {
+                let row = input[index]
+                liveIds.insert(row.id)
+                if let cached = citations[row.id],
+                   cached.text == row.text,
+                   cached.sources == sources
+                {
+                    result[row.id] = cached.rendered
+                    continue
+                }
+                let rendered = RenderedCitationText(
+                    text: RemoteCitations.numberCitations(text: row.text, sources: sources),
+                    sources: RemoteCitations.citedIn(text: row.text, sources: sources)
+                )
+                citations[row.id] = CitationEntry(text: row.text, sources: sources, rendered: rendered)
+                result[row.id] = rendered
+            }
+            turn = []
+        }
+        for (index, row) in input.enumerated() {
+            if row.kind == .user || row.kind == .compact {
+                flushTurn()
+            } else if row.kind == .assistant {
+                turn.append(index)
+            }
+        }
+        flushTurn()
+        if citations.count > liveIds.count + 16 {
+            citations = citations.filter { liveIds.contains($0.key) }
+        }
+        return result
+    }
+}
+
+private struct RemoteTranscriptItemView: View, Equatable {
+    let item: RemoteTranscriptItem
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item
+    }
 
     var body: some View {
-        let rendered = RemoteCitations.renderedRows(rows)
+        switch item {
+        case .row(_, _, let row, let rendered):
+            RemoteRowView(row: row, rendered: rendered)
+                .padding(.bottom, 10)
+        case .assistantBlock(_, let block, let isLast, let sources, let isStreaming):
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownBlockView(block: block, compact: false, selectable: !isStreaming)
+                if !sources.isEmpty {
+                    CitationSourcesView(sources: sources)
+                }
+            }
+            .padding(.bottom, isLast ? 10 : 8)
+        }
+    }
+}
+
+/// Scroll position bookkeeping that must not invalidate the view on every
+/// geometry change (content growth fires it on every streamed frame).
+@MainActor
+private final class RemoteTranscriptScrollState {
+    var distanceFromBottom: CGFloat = 0
+}
+
+struct RemoteTranscriptView: View {
+    /// The store is observed here, not in the screen around the transcript:
+    /// streamed `rows` invalidate only this view on each display frame.
+    let store: RemoteSessionStore
+    let emptyText: String
+    @State private var renderer = RemoteTranscriptRenderer()
+    @State private var scrollState = RemoteTranscriptScrollState()
+    @State private var pinnedToBottom = true
+    @State private var userScrolling = false
+
+    var body: some View {
+        let rows = store.rows
+        let running = store.running
+        let streamingRowId = running && rows.last?.kind == .assistant ? rows.last?.id : nil
+        let items = renderer.items(rows: rows, streamingRowId: streamingRowId)
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(rows) { row in
-                        RemoteRowView(row: row, rendered: rendered[row.id]).id(row.id)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(items) { item in
+                        RemoteTranscriptItemView(item: item)
+                            .equatable()
+                            .id(item.id)
                     }
                     if rows.isEmpty {
                         Text(emptyText)
@@ -85,19 +329,40 @@ struct RemoteTranscriptView: View {
                             .padding(.top, 24)
                     }
                 }
-                .padding()
+                .padding(.horizontal)
+                .padding(.vertical, 10)
             }
-            .onChange(of: rows.count) { _, _ in
-                if let last = rows.last {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                let visibleBottom = geometry.contentOffset.y
+                    + geometry.containerSize.height
+                    - geometry.contentInsets.bottom
+                return geometry.contentSize.height - visibleBottom
+            } action: { _, distance in
+                scrollState.distanceFromBottom = distance
+                // Content growth also changes the geometry; only user
+                // scrolling may unpin the transcript.
+                if userScrolling {
+                    pinnedToBottom = distance < 80
                 }
+            }
+            .onScrollPhaseChange { _, phase in
+                switch phase {
+                case .tracking, .interacting, .decelerating:
+                    userScrolling = true
+                case .idle:
+                    userScrolling = false
+                    pinnedToBottom = scrollState.distanceFromBottom < 80
+                case .animating:
+                    break
+                @unknown default:
+                    userScrolling = false
+                }
+            }
+            .onChange(of: items.count) { _, _ in
+                scrollToBottom(proxy, items: items)
             }
             .onChange(of: rows.last?.text) { _, _ in
-                if let last = rows.last {
-                    proxy.scrollTo(last.id, anchor: .bottom)
-                }
+                scrollToBottom(proxy, items: items)
             }
             .onTapGesture {
                 UIApplication.shared.sendAction(
@@ -106,6 +371,38 @@ struct RemoteTranscriptView: View {
                 )
             }
         }
+    }
+
+    /// Auto-follow only while the reader is already at the bottom; scrolling
+    /// up during a running answer no longer fights the reader.
+    private func scrollToBottom(_ proxy: ScrollViewProxy, items: [RemoteTranscriptItem]) {
+        guard pinnedToBottom, !userScrolling, let last = items.last else { return }
+        proxy.scrollTo(last.id, anchor: .bottom)
+    }
+}
+
+/// Follow-up sources attached to the final block of an assistant message.
+private struct CitationSourcesView: View {
+    let sources: [CitationSource]
+
+    var body: some View {
+        DisclosureGroup("来源（\(sources.count)）") {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(sources) { source in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("[\(source.n)]")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Text(source.descriptor)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+        }
+        .font(.caption)
     }
 }
 
@@ -142,9 +439,7 @@ struct RemoteRowView: View {
             }
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
-                Text(rendered?.text ?? row.text)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MarkdownView(text: rendered?.text ?? row.text)
                 if let sources = rendered?.sources, !sources.isEmpty {
                     DisclosureGroup("来源（\(sources.count)）") {
                         VStack(alignment: .leading, spacing: 4) {
@@ -190,10 +485,7 @@ struct RemoteRowView: View {
                     .foregroundStyle(.secondary)
             } else {
                 DisclosureGroup {
-                    Text(row.text)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    MarkdownView(text: row.text, style: .footnote, cacheKey: row.id)
                 } label: {
                     Label("上下文已压缩", systemImage: "arrow.down.right.and.arrow.up.left")
                         .font(.footnote)
@@ -587,7 +879,7 @@ struct RemoteComposer: View {
 }
 
 struct RemoteModelModeMenu: View {
-    @ObservedObject var store: RemoteSessionStore
+    let store: RemoteSessionStore
 
     private func isCurrent(_ entry: RemoteModelEntry) -> Bool {
         if let selection = store.modelSelection {
