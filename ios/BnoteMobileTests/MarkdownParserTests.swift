@@ -125,4 +125,170 @@ final class MarkdownParserTests: XCTestCase {
             "修复登录"
         )
     }
+
+    func testDocumentBlockOffsetsPointAtBlockStarts() {
+        let source = """
+        # 标题
+
+        第一段
+        第二行
+
+        ```swift
+        let x = 1
+        ```
+
+        - 一
+        - 二
+        """
+        let document = MarkdownParser.parseDocument(source)
+        XCTAssertEqual(document.blocks.count, document.blockOffsets.count)
+        XCTAssertEqual(document.blocks.count, 4)
+        let bytes = Array(source.utf8)
+        for (block, offset) in zip(document.blocks, document.blockOffsets) {
+            let start = String(decoding: bytes[offset...], as: UTF8.self)
+            switch block {
+            case .heading(let level, _):
+                XCTAssertEqual(level, 1)
+                XCTAssertTrue(start.hasPrefix("# 标题"), start)
+            case .paragraph:
+                XCTAssertTrue(start.hasPrefix("第一段"), start)
+            case .codeBlock:
+                XCTAssertTrue(start.hasPrefix("```swift"), start)
+            case .list:
+                XCTAssertTrue(start.hasPrefix("- 一"), start)
+            default:
+                XCTFail("unexpected block \(block)")
+            }
+        }
+    }
+
+    @MainActor
+    func testIncrementalCacheMatchesFullParseWhileStreaming() {
+        let source = """
+        ## 标题
+
+        第一段 **加粗** 与 `代码`。
+        第二行。
+
+        ```swift
+        let a = 1
+        let b = 2
+        ```
+
+        - 列表一
+          - 子项
+        - 列表二
+
+        | A | B |
+        | --- | ---: |
+        | 1 | 2 |
+
+        > 引用
+
+        结尾段落
+        """
+        let id = "stream-\(UUID().uuidString)"
+        defer { MarkdownDocumentCache.shared.removeAll() }
+        // Feed growing prefixes of mixed sizes (per character and in chunks).
+        var index = source.startIndex
+        var chunk = 1
+        while index < source.endIndex {
+            let end = source.index(index, offsetBy: chunk, limitedBy: source.endIndex) ?? source.endIndex
+            let prefix = String(source[..<end])
+            let cached = MarkdownDocumentCache.shared.blocks(for: id, text: prefix)
+            XCTAssertEqual(cached, MarkdownParser.parse(prefix), "prefix length \(prefix.count)")
+            index = end
+            chunk = chunk == 1 ? 3 : (chunk == 3 ? 7 : 1)
+        }
+    }
+
+    @MainActor
+    func testIncrementalCacheRebuildsOnNonAppendEdit() {
+        let id = "edit-\(UUID().uuidString)"
+        defer { MarkdownDocumentCache.shared.removeAll() }
+        let first = MarkdownDocumentCache.shared.blocks(for: id, text: "第一段\n\n第二段")
+        XCTAssertEqual(first, [.paragraph("第一段"), .paragraph("第二段")])
+        let replaced = MarkdownDocumentCache.shared.blocks(for: id, text: "第一段\n\n# 标题")
+        XCTAssertEqual(replaced, [.paragraph("第一段"), .heading(level: 1, text: "标题")])
+    }
+
+    func testInlineMarkupFastPathOnlySkipsPlainProse() {
+        XCTAssertFalse(InlineMarkdownText.hasInlineMarkup("普通的一段中文，没有标记。"))
+        XCTAssertFalse(InlineMarkdownText.hasInlineMarkup("plain English text 123"))
+        XCTAssertTrue(InlineMarkdownText.hasInlineMarkup("**加粗**"))
+        XCTAssertTrue(InlineMarkdownText.hasInlineMarkup("`code`"))
+        XCTAssertTrue(InlineMarkdownText.hasInlineMarkup("[链接](https://example.com)"))
+        XCTAssertTrue(InlineMarkdownText.hasInlineMarkup("~~删除~~"))
+        XCTAssertTrue(InlineMarkdownText.hasInlineMarkup("a &amp; b"))
+        XCTAssertTrue(InlineMarkdownText.hasInlineMarkup("\\*转义"))
+    }
+
+    @MainActor
+    func testTranscriptRendererCachesRowsAndMarksStreamingTail() {
+        let tool = RemoteChatRow(
+            id: "t1",
+            kind: .tool,
+            text: "[e1] invest_quote · 贵州茅台\nclose 1500",
+            toolName: "invest_quote",
+            toolDone: true,
+            toolFailed: false
+        )
+        let user = RemoteChatRow(
+            id: "u1",
+            kind: .user,
+            text: "怎么看",
+            toolName: nil,
+            toolDone: true,
+            toolFailed: false
+        )
+        var answer = RemoteChatRow(
+            id: "a1",
+            kind: .assistant,
+            text: "收盘价 [e1]",
+            toolName: nil,
+            toolDone: true,
+            toolFailed: false
+        )
+        let renderer = RemoteTranscriptRenderer()
+        let first = renderer.items(rows: [user, tool, answer], streamingRowId: "a1")
+        let firstAnswer = first.filter {
+            if case .assistantBlock = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(firstAnswer.count, 1)
+        if case .assistantBlock(_, let block, let isLast, let sources, let isStreaming) = firstAnswer[0] {
+            XCTAssertEqual(block, .paragraph("收盘价 [1]"))
+            XCTAssertTrue(isLast)
+            XCTAssertTrue(isStreaming)
+            XCTAssertEqual(sources.map(\.descriptor), ["invest_quote · 贵州茅台"])
+        } else {
+            XCTFail("expected assistant block")
+        }
+        // Unchanged rows keep the very same item values across frames.
+        let second = renderer.items(rows: [user, tool, answer], streamingRowId: "a1")
+        XCTAssertEqual(first, second)
+        // The streaming row grows: only its tail item changes, and the turn's
+        // numbering matches the pure citation renderer.
+        answer.text += " 与 [e1] 复核。"
+        let third = renderer.items(rows: [user, tool, answer], streamingRowId: "a1")
+        let pure = RemoteCitations.renderedRows([user, tool, answer])
+        let thirdAnswer = third.filter {
+            if case .assistantBlock = $0 { return true }
+            return false
+        }
+        if case .assistantBlock(_, let block, _, let sources, let isStreaming) = thirdAnswer[0] {
+            XCTAssertEqual(block, .paragraph(pure["a1"]?.text ?? ""))
+            XCTAssertEqual(sources, pure["a1"]?.sources ?? [])
+            XCTAssertTrue(isStreaming)
+        } else {
+            XCTFail("expected assistant block")
+        }
+        // When the turn ends the last block becomes selectable again.
+        let finished = renderer.items(rows: [user, tool, answer], streamingRowId: nil)
+        if case .assistantBlock(_, _, _, _, let isStreaming) = finished.last {
+            XCTAssertFalse(isStreaming)
+        } else {
+            XCTFail("expected assistant block")
+        }
+    }
 }

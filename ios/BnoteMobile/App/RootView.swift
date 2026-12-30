@@ -21,6 +21,12 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             lock.sceneChanged(phase)
+            // The reveal clock pauses off-screen; publish the queued tail now
+            // so the model is complete the moment the app is backgrounded.
+            if phase != .active {
+                services.code.flushStream()
+                services.invest.flushStream()
+            }
         }
         .task {
             await lock.unlockIfNeeded()
@@ -85,7 +91,7 @@ private struct MainTabs: View {
         }
         .environmentObject(services.todo)
         .environmentObject(services.remote)
-        .environmentObject(services.code)
-        .environmentObject(services.invest)
+        .environment(services.code)
+        .environment(services.invest)
     }
 }

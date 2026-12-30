@@ -1,8 +1,10 @@
 import Foundation
+import Observation
 
 /// The phone-side model of the Mac's coding sessions: a view over the Mac's
 /// `Session`, plus the project list and the current turn's diff.
 @MainActor
+@Observable
 final class CodeStore: RemoteSessionStore {
     typealias ChatRow = RemoteChatRow
     typealias PendingPermission = RemotePendingPermission
@@ -34,14 +36,14 @@ final class CodeStore: RemoteSessionStore {
         var id: String { path }
     }
 
-    @Published private(set) var projects: [Project] = []
-    @Published private(set) var selectedProject: Project?
+    private(set) var projects: [Project] = []
+    private(set) var selectedProject: Project?
     /// Project of the currently open session, for the chat header.
-    @Published private(set) var currentProjectId: String?
-    @Published private(set) var sessions: [SessionSummary] = []
-    @Published private(set) var diffFiles: [DiffFile] = []
-    @Published private(set) var checkpointId: String?
-    @Published private(set) var canRollback = false
+    private(set) var currentProjectId: String?
+    private(set) var sessions: [SessionSummary] = []
+    private(set) var diffFiles: [DiffFile] = []
+    private(set) var checkpointId: String?
+    private(set) var canRollback = false
 
     // MARK: - Project and session list
 

@@ -39,26 +39,68 @@ struct MarkdownTable: Equatable, Sendable {
     let rows: [[String]]
 }
 
+/// Parsed top-level blocks plus the UTF-8 byte offset in the normalized source
+/// where each block starts. The offsets let the streaming cache reparse only
+/// the trailing block when text is appended.
+struct MarkdownDocument: Equatable, Sendable {
+    let blocks: [MarkdownBlock]
+    let blockOffsets: [Int]
+}
+
 /// A compact GFM-ish Markdown block parser tuned for chat transcripts:
 /// headings, paragraphs, fenced code, blockquotes, nested lists and task
 /// lists, pipe tables, and thematic breaks. Unclosed fences (mid-stream)
 /// render as code instead of leaking backticks.
 enum MarkdownParser {
     static func parse(_ source: String) -> [MarkdownBlock] {
+        parseDocument(source).blocks
+    }
+
+    static func parseDocument(_ source: String) -> MarkdownDocument {
         let normalized = source
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        var lines = normalized.components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        return parseBlocks(lines)
+        var lines: [String] = []
+        var offsets: [Int] = []
+        var lineStart = normalized.startIndex
+        var cursor = normalized.startIndex
+        var byteOffset = 0
+        while cursor < normalized.endIndex {
+            if normalized[cursor] == "\n" {
+                let line = normalized[lineStart..<cursor]
+                lines.append(String(line))
+                offsets.append(byteOffset)
+                byteOffset += line.utf8.count + 1
+                cursor = normalized.index(after: cursor)
+                lineStart = cursor
+            } else {
+                cursor = normalized.index(after: cursor)
+            }
+        }
+        if lineStart < normalized.endIndex {
+            let line = normalized[lineStart...]
+            lines.append(String(line))
+            offsets.append(byteOffset)
+        }
+        let parsed = parseBlocks(lines, lineOffsets: offsets)
+        return MarkdownDocument(blocks: parsed.blocks, blockOffsets: parsed.starts)
     }
 
     // MARK: - Blocks
 
-    private static func parseBlocks(_ lines: [String]) -> [MarkdownBlock] {
+    private static func parseBlocks(
+        _ lines: [String],
+        lineOffsets: [Int]? = nil
+    ) -> (blocks: [MarkdownBlock], starts: [Int]) {
         var blocks: [MarkdownBlock] = []
+        var starts: [Int] = []
         var index = 0
+        func emit(_ block: MarkdownBlock, at line: Int) {
+            blocks.append(block)
+            if let lineOffsets { starts.append(lineOffsets[line]) }
+        }
         while index < lines.count {
+            let blockStart = index
             let line = lines[index]
             if isBlank(line) {
                 index += 1
@@ -66,20 +108,20 @@ enum MarkdownParser {
             }
             if let fence = fenceOpen(line) {
                 let (code, next) = collectFence(lines, from: index + 1, marker: fence.marker, length: fence.length)
-                blocks.append(.codeBlock(
+                emit(.codeBlock(
                     language: fence.info.isEmpty ? nil : fence.info.split(whereSeparator: \.isWhitespace).first.map(String.init),
                     code: code
-                ))
+                ), at: blockStart)
                 index = next
                 continue
             }
             if let heading = atxHeading(line) {
-                blocks.append(.heading(level: heading.level, text: heading.text))
+                emit(.heading(level: heading.level, text: heading.text), at: blockStart)
                 index += 1
                 continue
             }
             if isRule(line) {
-                blocks.append(.rule)
+                emit(.rule, at: blockStart)
                 index += 1
                 continue
             }
@@ -89,23 +131,23 @@ enum MarkdownParser {
                     inner.append(content)
                     index += 1
                 }
-                blocks.append(.quote(parseBlocks(inner)))
+                emit(.quote(parseBlocks(inner).blocks), at: blockStart)
                 continue
             }
             if let first = listItem(line) {
                 let (items, next) = collectList(lines, from: index, first: first)
-                blocks.append(.list(items))
+                emit(.list(items), at: blockStart)
                 index = next
                 continue
             }
             if let table = tableStart(lines, at: index) {
                 let (value, next) = collectTable(lines, from: index + 2, headers: table.headers, alignments: table.alignments)
-                blocks.append(.table(value))
+                emit(.table(value), at: blockStart)
                 index = next
                 continue
             }
             if index + 1 < lines.count, let level = setextUnderline(lines[index + 1]) {
-                blocks.append(.heading(level: level, text: line.trimmingCharacters(in: .whitespaces)))
+                emit(.heading(level: level, text: line.trimmingCharacters(in: .whitespaces)), at: blockStart)
                 index += 2
                 continue
             }
@@ -117,10 +159,10 @@ enum MarkdownParser {
                 index += 1
             }
             if !paragraph.isEmpty {
-                blocks.append(.paragraph(paragraph.joined(separator: "\n")))
+                emit(.paragraph(paragraph.joined(separator: "\n")), at: blockStart)
             }
         }
-        return blocks
+        return (blocks, starts)
     }
 
     private static func isBlockStart(_ lines: [String], at index: Int) -> Bool {

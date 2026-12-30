@@ -5,7 +5,7 @@ import SwiftUI
 /// Mac invest agent's streamed answers with numbered evidence sources.
 struct InvestView: View {
     @EnvironmentObject private var remote: RemoteLink
-    @EnvironmentObject private var invest: InvestStore
+    @Environment(InvestStore.self) private var invest
 
     var body: some View {
         Group {
@@ -83,14 +83,20 @@ struct InvestView: View {
     private var chooser: some View {
         List {
             Section {
-                Picker("浏览方式", selection: $invest.browse) {
+                Picker("浏览方式", selection: Binding(
+                    get: { invest.browse },
+                    set: { invest.browse = $0 }
+                )) {
                     ForEach(InvestStore.Browse.allCases) { option in
                         Text(option.label).tag(option)
                     }
                 }
                 .pickerStyle(.segmented)
                 if invest.browse == .search {
-                    TextField("代码或名称，如 600519 / 茅台", text: $invest.query)
+                    TextField("代码或名称，如 600519 / 茅台", text: Binding(
+                        get: { invest.query },
+                        set: { invest.query = $0 }
+                    ))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.search)
@@ -263,7 +269,7 @@ struct InvestView: View {
                 compacting: invest.compacting
             )
             RemoteTranscriptView(
-                rows: invest.rows,
+                store: invest,
                 emptyText: "提问这家公司、板块或研究主题；回答里的 [1]、[2] 对应本地行情与文档来源。"
             )
             if let permission = invest.pendingPermission {
@@ -282,7 +288,10 @@ struct InvestView: View {
                 RemoteQueueStrip(inputs: invest.queuedInputs)
             }
             RemoteComposer(
-                draft: $invest.draft,
+                draft: Binding(
+                    get: { invest.draft },
+                    set: { invest.draft = $0 }
+                ),
                 placeholder: "让 Mac 上的投资 agent 研究…",
                 live: remote.status.isLive
             ) {

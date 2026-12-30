@@ -3,7 +3,7 @@ import SwiftUI
 /// Read-only diff of the current turn, relative to the checkpoint taken when
 /// the turn started. The phone never edits the repository here.
 struct DiffSheet: View {
-    @EnvironmentObject private var code: CodeStore
+    @Environment(CodeStore.self) private var code
     @Environment(\.dismiss) private var dismiss
     @State private var selected: CodeStore.DiffFile?
     @State private var patch: String?

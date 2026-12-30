@@ -2,7 +2,9 @@ import SwiftUI
 
 /// Parsed-block cache keyed by a stable row id, so re-rendering the
 /// transcript (and streaming the next token) only re-parses the row whose
-/// text actually changed.
+/// text actually changed. When the text only grew (streaming appends), the
+/// completed blocks keep their parsed values and only the last top-level
+/// block is reparsed.
 @MainActor
 final class MarkdownDocumentCache {
     static let shared = MarkdownDocumentCache()
@@ -10,6 +12,11 @@ final class MarkdownDocumentCache {
     private struct Entry {
         let source: String
         let blocks: [MarkdownBlock]
+        /// UTF-8 byte offset in `source` where the last top-level block starts.
+        let tailOffset: Int
+        /// CRLF sources are rare; they skip the incremental path so the byte
+        /// offsets stay aligned with the normalized text.
+        let hasCR: Bool
     }
 
     private var entries: [String: Entry] = [:]
@@ -17,19 +24,50 @@ final class MarkdownDocumentCache {
     private let limit = 256
 
     func blocks(for id: String, text: String) -> [MarkdownBlock] {
-        if let entry = entries[id], entry.source == text {
-            return entry.blocks
+        if let entry = entries[id] {
+            if entry.source == text { return entry.blocks }
+            if let updated = incrementallyUpdated(entry, to: text) {
+                entries[id] = updated
+                return updated.blocks
+            }
         }
-        let parsed = MarkdownParser.parse(text)
+        let document = MarkdownParser.parseDocument(text)
+        let entry = Entry(
+            source: text,
+            blocks: document.blocks,
+            tailOffset: document.blockOffsets.last ?? 0,
+            hasCR: text.contains("\r")
+        )
         if entries[id] == nil {
             order.append(id)
         }
-        entries[id] = Entry(source: text, blocks: parsed)
+        entries[id] = entry
         while order.count > limit {
             let evicted = order.removeFirst()
             entries[evicted] = nil
         }
-        return parsed
+        return entry.blocks
+    }
+
+    private func incrementallyUpdated(_ previous: Entry, to text: String) -> Entry? {
+        guard !previous.blocks.isEmpty, !previous.hasCR else { return nil }
+        guard text.utf8.count >= previous.source.utf8.count,
+              text.utf8.starts(with: previous.source.utf8)
+        else { return nil }
+        let start = text.utf8.index(text.utf8.startIndex, offsetBy: previous.tailOffset)
+        let tail = String(text[start...])
+        // `previous` had no CR, so a CR can only have arrived with the append.
+        guard !tail.contains("\r") else { return nil }
+        let parsed = MarkdownParser.parseDocument(tail)
+        var blocks = Array(previous.blocks.dropLast())
+        blocks.append(contentsOf: parsed.blocks)
+        let tailOffset: Int
+        if let last = parsed.blockOffsets.last {
+            tailOffset = previous.tailOffset + last
+        } else {
+            tailOffset = previous.tailOffset
+        }
+        return Entry(source: text, blocks: blocks, tailOffset: tailOffset, hasCR: false)
     }
 
     func removeAll() {
@@ -67,16 +105,40 @@ struct MarkdownView: View {
 
 /// Inline Markdown (bold, italic, strikethrough, inline code, links) built
 /// from Foundation's inline parser and restyled for SwiftUI's Text.
+///
+/// Plain prose (no inline syntax characters) skips the parser entirely: most
+/// streamed paragraphs are plain text, and Foundation's inline parser costs
+/// ~30× more than a plain `Text`. Parsed runs are cached by source so blocks
+/// scrolled back into view reuse their attributed text.
 struct InlineMarkdownText: View {
     let source: String
     var textStyle: Font.TextStyle = .body
     var weight: Font.Weight? = nil
 
     var body: some View {
-        Text(Self.attributed(source, textStyle: textStyle, weight: weight))
+        if Self.hasInlineMarkup(source) {
+            Text(InlineMarkdownCache.shared.attributed(source, textStyle: textStyle, weight: weight))
+        } else {
+            Text(source)
+                .font(.system(textStyle, weight: weight))
+        }
     }
 
-    static func attributed(
+    /// Characters that can start inline Markdown syntax. Without any of them
+    /// Foundation's inline parser would return the source unchanged.
+    nonisolated static func hasInlineMarkup(_ source: String) -> Bool {
+        for scalar in source.unicodeScalars {
+            switch scalar {
+            case "*", "_", "`", "~", "[", "]", "<", ">", "\\", "&":
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    static func buildAttributed(
         _ source: String,
         textStyle: Font.TextStyle,
         weight: Font.Weight?
@@ -119,27 +181,69 @@ struct InlineMarkdownText: View {
     }
 }
 
+@MainActor
+final class InlineMarkdownCache {
+    static let shared = InlineMarkdownCache()
+
+    private struct Key: Hashable {
+        let source: String
+        let textStyle: Font.TextStyle
+        let weight: Font.Weight?
+    }
+
+    private var entries: [Key: AttributedString] = [:]
+    private var order: [Key] = []
+    private let limit = 512
+
+    func attributed(
+        _ source: String,
+        textStyle: Font.TextStyle,
+        weight: Font.Weight?
+    ) -> AttributedString {
+        let key = Key(source: source, textStyle: textStyle, weight: weight)
+        if let cached = entries[key] { return cached }
+        let built = InlineMarkdownText.buildAttributed(source, textStyle: textStyle, weight: weight)
+        if entries[key] == nil {
+            order.append(key)
+            if order.count > limit {
+                let evicted = order.removeFirst()
+                entries[evicted] = nil
+            }
+        }
+        entries[key] = built
+        return built
+    }
+}
+
 struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let compact: Bool
+    var selectable: Bool = true
 
     private var bodyStyle: Font.TextStyle { compact ? .footnote : .body }
 
     var body: some View {
+        if selectable {
+            content.textSelection(.enabled)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch block {
         case .heading(let level, let text):
             heading(level: level, text: text)
-                .textSelection(.enabled)
         case .paragraph(let text):
             InlineMarkdownText(source: text, textStyle: bodyStyle)
                 .lineSpacing(3)
-                .textSelection(.enabled)
         case .codeBlock(let language, let code):
             codeBlock(language: language, code: code)
         case .quote(let blocks):
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, inner in
-                    MarkdownBlockView(block: inner, compact: compact)
+                    MarkdownBlockView(block: inner, compact: compact, selectable: selectable)
                 }
             }
             .padding(.leading, 11)
@@ -185,7 +289,6 @@ struct MarkdownBlockView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(compact ? .footnote : .callout, design: .monospaced))
-                    .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -203,7 +306,6 @@ struct MarkdownBlockView: View {
             marker(for: item)
                 .frame(minWidth: 18, alignment: .trailing)
             InlineMarkdownText(source: item.text, textStyle: bodyStyle)
-                .textSelection(.enabled)
         }
         .padding(.leading, CGFloat(item.depth) * 16)
     }
@@ -253,7 +355,6 @@ struct MarkdownBlockView: View {
             weight: header ? .semibold : nil
         )
         .frame(minWidth: 40, alignment: frameAlignment(alignment))
-        .textSelection(.enabled)
     }
 
     private func alignment(

@@ -5,7 +5,7 @@ import SwiftUI
 /// attached history or a sequenced event.
 struct CodeView: View {
     @EnvironmentObject private var remote: RemoteLink
-    @EnvironmentObject private var code: CodeStore
+    @Environment(CodeStore.self) private var code
     @State private var showDiff = false
 
     var body: some View {
@@ -30,7 +30,7 @@ struct CodeView: View {
         .toolbar { toolbar }
         .sheet(isPresented: $showDiff) {
             DiffSheet()
-                .environmentObject(code)
+                .environment(code)
         }
         .task {
             code.bind(remote)
@@ -159,7 +159,7 @@ struct CodeView: View {
                 compacting: code.compacting
             )
             RemoteTranscriptView(
-                rows: code.rows,
+                store: code,
                 emptyText: "还没有消息。发送一条指令，Mac 上的 agent 会在当前 checkout 里改代码。"
             )
             if let permission = code.pendingPermission {
@@ -178,7 +178,7 @@ struct CodeView: View {
                 RemoteQueueStrip(inputs: code.queuedInputs)
             }
             RemoteComposer(
-                draft: $code.draft,
+                draft: Binding(get: { code.draft }, set: { code.draft = $0 }),
                 placeholder: "让 Mac 上的 agent 改代码…",
                 live: remote.status.isLive
             ) {
