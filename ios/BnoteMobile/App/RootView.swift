@@ -15,6 +15,17 @@ struct RootView: View {
         Group {
             if lock.unlocked {
                 MainTabs()
+                    .environmentObject(services.focus)
+                    .environmentObject(services.screenTime)
+                    .fullScreenCover(
+                        isPresented: Binding(
+                            get: { services.focus.isImmersive },
+                            set: { _ in }
+                        )
+                    ) {
+                        FocusSessionView()
+                            .environmentObject(services.focus)
+                    }
             } else {
                 LockView()
             }
@@ -27,6 +38,7 @@ struct RootView: View {
                 services.code.flushStream()
                 services.invest.flushStream()
             }
+            services.focus.setActive(phase == .active)
         }
         .task {
             await lock.unlockIfNeeded()
@@ -71,13 +83,16 @@ private struct MainTabs: View {
     @State private var selection: TabId = .code
 
     private enum TabId: Hashable {
-        case todo, code, invest, settings
+        case todo, focus, code, invest, settings
     }
 
     var body: some View {
         TabView(selection: $selection) {
             Tab("待办", systemImage: "checkmark.circle", value: TabId.todo) {
                 NavigationStack { TodoView() }
+            }
+            Tab("专注", systemImage: "moon.stars", value: TabId.focus) {
+                NavigationStack { FocusView() }
             }
             Tab("代码", systemImage: "terminal", value: TabId.code) {
                 NavigationStack { CodeView() }
@@ -93,5 +108,7 @@ private struct MainTabs: View {
         .environmentObject(services.remote)
         .environment(services.code)
         .environment(services.invest)
+        .environmentObject(services.focus)
+        .environmentObject(services.screenTime)
     }
 }

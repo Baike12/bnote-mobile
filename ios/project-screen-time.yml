@@ -1,0 +1,87 @@
+include:
+  - project.yml
+targets:
+  BnoteMobile:
+    dependencies:
+      - target: FocusDeviceActivityMonitor
+      - target: FocusShieldConfiguration
+      - target: FocusShieldAction
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: ScreenTime/BnoteMobile.screentime.entitlements
+    attributes:
+      SystemCapabilities:
+        com.apple.FamilyControls:
+          enabled: 1
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
+  FocusDeviceActivityMonitor:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ScreenTimeExtensions/FocusDeviceActivityMonitor
+        excludes:
+          - Info.plist
+      - path: BnoteMobile/Core/Focus/FocusCore.swift
+      - path: BnoteMobile/Core/Focus/ScreenTime/FocusShared.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile.focus.monitor
+        PRODUCT_NAME: FocusDeviceActivityMonitor
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ScreenTimeExtensions/FocusDeviceActivityMonitor/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScreenTime/FocusExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    attributes:
+      SystemCapabilities:
+        com.apple.FamilyControls:
+          enabled: 1
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
+  FocusShieldConfiguration:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ScreenTimeExtensions/FocusShieldConfiguration
+        excludes:
+          - Info.plist
+      - path: BnoteMobile/Core/Focus/FocusCore.swift
+      - path: BnoteMobile/Core/Focus/ScreenTime/FocusShared.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile.focus.shieldconfig
+        PRODUCT_NAME: FocusShieldConfiguration
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ScreenTimeExtensions/FocusShieldConfiguration/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScreenTime/FocusExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    attributes:
+      SystemCapabilities:
+        com.apple.FamilyControls:
+          enabled: 1
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
+  FocusShieldAction:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ScreenTimeExtensions/FocusShieldAction
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile.focus.shieldaction
+        PRODUCT_NAME: FocusShieldAction
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ScreenTimeExtensions/FocusShieldAction/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScreenTime/FocusExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    attributes:
+      SystemCapabilities:
+        com.apple.FamilyControls:
+          enabled: 1
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1

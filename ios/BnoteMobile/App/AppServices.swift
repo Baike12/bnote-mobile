@@ -12,6 +12,8 @@ final class AppServices: ObservableObject {
     let remote: RemoteLink
     let code: CodeStore
     let invest: InvestStore
+    let screenTime: FocusScreenTime
+    let focus: FocusStore
     private var started = false
 
     init() {
@@ -20,6 +22,9 @@ final class AppServices: ObservableObject {
         self.remote = RemoteLink(deviceName: name)
         self.code = CodeStore()
         self.invest = InvestStore()
+        let screenTime = FocusScreenTime()
+        self.screenTime = screenTime
+        self.focus = FocusStore(screenTime: screenTime)
     }
 
     func start() async {
@@ -31,6 +36,9 @@ final class AppServices: ObservableObject {
         code.bind(remote)
         invest.bind(remote)
         remote.start()
+        // The focus cover is the app's foreground promise: restore it before
+        // the slower todo sync so a running stretch is on screen immediately.
+        await focus.start()
         await todo.start()
     }
 }

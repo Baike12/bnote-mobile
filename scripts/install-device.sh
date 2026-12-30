@@ -38,6 +38,17 @@ if [[ -z "$device" ]]; then
 fi
 
 cd "$root/ios"
+spec="project.yml"
+if [[ "${FOCUS_SCREEN_TIME:-0}" == "1" ]]; then
+  spec="project-screen-time.yml"
+  echo "FOCUS_SCREEN_TIME=1: the Family Controls entitlement needs a paid Apple Developer Program team." >&2
+fi
+if ! command -v xcodegen >/dev/null 2>&1; then
+  echo "xcodegen is required (brew install xcodegen)" >&2
+  exit 1
+fi
+xcodegen generate --spec "$spec"
+
 # Release by default: the device build runs optimized Swift, which matters
 # for the per-frame Markdown/streaming path. Override with CONFIGURATION=Debug.
 configuration="${CONFIGURATION:-Release}"

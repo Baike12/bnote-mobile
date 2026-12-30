@@ -10,30 +10,47 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
 targets:
   BnoteMobile:
     type: application
     platform: iOS
     sources:
       - path: BnoteMobile
-    info:
-      path: BnoteMobile/Info.plist
-      properties:
-        CFBundleDisplayName: bnote
-        NSFaceIDUsageDescription: 解锁 bnote 需要 Face ID
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-        # Lets the display-link token pacer run at the ProMotion rate (120 Hz)
-        # on capable iPhones instead of the default 60 Hz cap.
-        CADisableMinimumFrameDurationOnPhone: true
+        excludes:
+          - Info.plist
+      - path: Shared
+    dependencies:
+      - target: FocusLiveActivity
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile
         PRODUCT_NAME: bnote
         PRODUCT_MODULE_NAME: BnoteMobile
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: BnoteMobile/Info.plist
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+  FocusLiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: FocusLiveActivity
+        excludes:
+          - Info.plist
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.baike.bnotemobile.focusactivity
+        PRODUCT_NAME: FocusLiveActivity
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: FocusLiveActivity/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
   BnoteMobileTests:
     type: bundle.unit-test
     platform: iOS

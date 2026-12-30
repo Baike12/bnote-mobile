@@ -15,6 +15,15 @@ final class AppLock: ObservableObject {
 
     func unlockIfNeeded() async {
         guard !unlocked, !evaluating else { return }
+        // An app-hosted test run cannot answer a Face ID or passcode prompt;
+        // XCTest passes its configuration as a launch argument (and some
+        // runners also set the environment variable).
+        let process = ProcessInfo.processInfo
+        if process.environment["XCTestConfigurationFilePath"] != nil
+            || process.arguments.contains("-XCTestConfigurationFilePath") {
+            unlocked = true
+            return
+        }
         evaluating = true
         defer { evaluating = false }
 

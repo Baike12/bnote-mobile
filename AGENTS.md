@@ -119,6 +119,7 @@ swiftc -swift-version 6 \
   ios/BnoteMobile/Core/Remote/CodeStore.swift \
   ios/BnoteMobile/Core/Remote/InvestStore.swift \
   scripts/remote-check/main.swift -o /tmp/remote-check && /tmp/remote-check
+swiftc ios/BnoteMobile/Core/Focus/FocusCore.swift scripts/focus-check/main.swift -o /tmp/focus-check && /tmp/focus-check
 ./scripts/gen-vectors.sh        # rewrite protocol/vectors (Swift + CryptoKit)
 ./scripts/sync-vectors.sh --check
 
@@ -136,6 +137,17 @@ Device install and the weekly re-sign:
 DEVELOPMENT_TEAM=ABCDE12345 scripts/install-device.sh   # first install
 DEVELOPMENT_TEAM=ABCDE12345 scripts/resign.sh           # every 7 days
 ```
+
+Focus mode has two layers: the in-app session (free team) and the Screen Time
+shield (paid ADP team, Family Controls). The shield build is opt-in:
+
+```bash
+FOCUS_SCREEN_TIME=1 DEVELOPMENT_TEAM=ABCDE12345 scripts/install-device.sh
+```
+
+The default build stays installable with a free personal team. Family Controls
+is ADP-only, so the shield is never in the default project; see
+`docs/focus-mode.md`.
 
 Project skills under `.claude/skills/` are vendored from two MIT repos; read
 `.claude/skills/VENDOR.md` before using them. They never override the iOS 18
